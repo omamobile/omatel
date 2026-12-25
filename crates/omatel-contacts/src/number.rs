@@ -114,14 +114,23 @@ pub fn dial_part(s: &str) -> (&str, &str) {
     }
 }
 
+/// The most digits a number can have to be taken for a short code.
+const MAX_SHORT_CODE: usize = 6;
+
 /// E.164 form ("+12025550100") of a number, or None when it doesn't parse
-/// as a phone number (a short code, an alphanumeric sender).
+/// as a phone number (a short code, an alphanumeric sender). Up to six
+/// digits without a country code are a short code unless they are a valid
+/// number in the region: some countries have national numbers that short.
 pub fn to_e164(raw: &str, region: &str) -> Option<String> {
     let digits = raw.chars().filter(|c| c.is_ascii_digit()).count();
     if !(5..=17).contains(&digits) || raw.chars().any(|c| c.is_alphabetic()) {
         return None;
     }
     let n = phonenumber::parse(country_id(region), raw).ok()?;
+    let international = n.code().source() == country::Source::Plus;
+    if digits <= MAX_SHORT_CODE && !international && !n.is_valid() {
+        return None;
+    }
     let s = n.format().mode(Mode::E164).to_string();
     (s.len() > 4).then_some(s)
 }
@@ -374,6 +383,43 @@ mod tests {
         assert_eq!(normalize("202-555-0100", "US"), "+12025550100");
         assert_eq!(normalize(" 7726 ", "US"), "7726");
         assert_eq!(normalize("ACME Bank", "US"), "ACME Bank");
+    }
+
+    #[test]
+    fn a_short_code_is_kept_as_given() {
+        for region in ["US", "CA", "GB", "GR", "FR", "IT", "IN", "SE", "AU", "NZ"] {
+            for code in ["40404", "72227", "116117"] {
+                assert_eq!(normalize(code, region), code, "{region}");
+                assert_eq!(display(code, region), code, "{region}");
+                assert_eq!(to_e164(code, region), None, "{region}");
+            }
+        }
+        assert_eq!(normalize(" 404-04 ", "US"), "40404");
+        assert!(same_number("40404", "404 04", "US"));
+        assert!(!same_number("40404", "+140404", "US"));
+    }
+
+    /// Valid in libphonenumber's metadata for the region. The first six are
+    /// its example numbers.
+    #[test]
+    fn short_national_numbers_keep_the_country_code() {
+        for (raw, region, want) in [
+            ("312345", "AD", "+376312345"),
+            ("211234", "FO", "+298211234"),
+            ("221234", "GL", "+299221234"),
+            ("751234", "NC", "+687751234"),
+            ("51234", "FK", "+50051234"),
+            ("71234", "CK", "+68271234"),
+            ("40404", "DE", "+4940404"),
+            ("131114", "AU", "+61131114"),
+        ] {
+            assert_eq!(normalize(raw, region), want, "{region}");
+            assert!(same_number(raw, want, region), "{region}");
+        }
+        // Written with the country code, it is left as it was.
+        assert_eq!(normalize("+140404", "US"), "+140404");
+        // More than six digits: as before, valid or not.
+        assert_eq!(normalize("555-0100", "US"), "+15550100");
     }
 
     #[test]
