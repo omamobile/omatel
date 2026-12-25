@@ -130,6 +130,21 @@ mod tests {
         assert!(b.list().unwrap().is_empty());
     }
 
+    /// Short codes used to be stored with the region's country code.
+    #[test]
+    fn an_older_block_of_a_short_code_still_counts() {
+        let b = BlockList::open_in_memory().unwrap();
+        b.conn
+            .execute("INSERT INTO blocked VALUES ('+140404', '40404', 0)", [])
+            .unwrap();
+        for region in ["US", "GR"] {
+            assert!(b.is_blocked("40404", region).unwrap());
+            assert!(!b.is_blocked("40405", region).unwrap());
+        }
+        assert_eq!(b.remove("40404", "US").unwrap(), 1);
+        assert!(b.list().unwrap().is_empty());
+    }
+
     #[test]
     fn unblocking_one_reading_keeps_the_other() {
         let both = || {

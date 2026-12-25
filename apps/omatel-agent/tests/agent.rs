@@ -425,6 +425,23 @@ async fn incoming_sms_stored_deleted_notified_and_replied() {
 }
 
 #[tokio::test]
+async fn a_short_code_keeps_its_thread_and_gets_the_reply() {
+    let r = rig().await;
+    let mut changed = r.messages.receive_messages_changed().await.unwrap();
+    r.modem
+        .receive_sms("40404", "Reply YES to confirm", "2026-10-14T09:30:00+00:00")
+        .await
+        .unwrap();
+    let conv = next(&mut changed).await.args().unwrap().conversation;
+    let c = r.store().conversation(conv).unwrap().unwrap();
+    assert_eq!(c.address, "40404");
+    let (to, _) = r.messages.send("40404", "YES").await.unwrap();
+    assert_eq!(to, conv);
+    eventually(|| async { r.modem.sent().len() == 1 }).await;
+    assert_eq!(r.modem.sent()[0].number, "40404");
+}
+
+#[tokio::test]
 async fn duplicate_sms_is_stored_once_and_wap_push_is_left_alone() {
     let r = rig().await;
     let a = r
