@@ -768,3 +768,90 @@ async fn a_call_rings_until_it_is_ended() {
     r.phone.decline(path.as_str()).await.unwrap();
     eventually(|| async { *f.ended.lock().unwrap() == vec![7] }).await;
 }
+
+/// A feedbackd that answers only when told to, as one that is still starting.
+struct SlowFeedback {
+    asked: Arc<tokio::sync::Notify>,
+    answer: Arc<tokio::sync::Notify>,
+    ended: Arc<Mutex<Vec<u32>>>,
+}
+
+#[zbus::interface(name = "org.sigxcpu.Feedback")]
+impl SlowFeedback {
+    async fn trigger_feedback(
+        &self,
+        _app_id: String,
+        _event: String,
+        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _timeout: i32,
+    ) -> u32 {
+        self.asked.notify_one();
+        self.answer.notified().await;
+        7
+    }
+
+    fn end_feedback(&self, id: u32) {
+        self.ended.lock().unwrap().push(id);
+    }
+}
+
+/// Silenced by hand: the ringtone stops, the call goes on ringing, and the
+/// next call rings again. `early`: asked before feedbackd has answered.
+async fn silence_by_hand(early: bool) {
+    let r = rig().await;
+    let (asked, answer) = (Arc::default(), Arc::default());
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let feedbackd = r._session.connect().await.unwrap();
+    feedbackd
+        .object_server()
+        .at(
+            "/org/sigxcpu/Feedback",
+            SlowFeedback {
+                asked: Arc::clone(&asked),
+                answer: Arc::clone(&answer),
+                ended: ended.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    feedbackd
+        .request_name("org.sigxcpu.Feedback")
+        .await
+        .unwrap();
+
+    assert!(!r.phone.silence_ring().await.unwrap());
+    let path = r.modem.ring(FRIEND).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        .await
+        .unwrap();
+    if early {
+        assert!(r.phone.silence_ring().await.unwrap());
+        answer.notify_one();
+    } else {
+        answer.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(ended.lock().unwrap().is_empty());
+        assert!(r.phone.silence_ring().await.unwrap());
+    }
+    eventually(|| async { *ended.lock().unwrap() == vec![7] }).await;
+    assert!(!r.phone.silence_ring().await.unwrap());
+    let calls = r.phone.list_calls().await.unwrap();
+    assert!(calls.len() == 1 && calls[0].is_ringing_in());
+    r.phone.decline(path.as_str()).await.unwrap();
+    eventually(|| async { r.log().recent(10).unwrap().len() == 1 }).await;
+    assert_eq!(*ended.lock().unwrap(), vec![7]);
+    r.modem.ring(FRIEND).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn silence_ring_stops_the_ringtone_only() {
+    silence_by_hand(false).await;
+}
+
+#[tokio::test]
+async fn silence_ring_before_the_ringtone_has_started() {
+    silence_by_hand(true).await;
+}

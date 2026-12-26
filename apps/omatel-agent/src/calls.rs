@@ -90,6 +90,7 @@ pub async fn track(agent: Arc<Agent>, path: OwnedObjectPath) {
                 silenced: false,
                 post_dial: String::new(),
                 feedback: None,
+                hushed: false,
                 notification: None,
                 logged: false,
             },
@@ -222,18 +223,25 @@ async fn ringing(agent: &Arc<Agent>, key: &str) {
     } else {
         audio::ring(&agent.session).await
     };
-    let still_ringing = {
+    let (still_ringing, hushed) = {
         let mut calls = agent.calls.lock().unwrap();
         match calls.get_mut(key) {
             Some(t) => {
                 t.silenced = silenced;
                 t.notification = note;
-                t.feedback = feedback;
-                t.info.is_ringing_in()
+                // Silenced by hand while feedbackd was still answering.
+                t.feedback = feedback.filter(|_| !t.hushed);
+                (t.info.is_ringing_in(), t.hushed)
             }
-            None => false,
+            None => (false, false),
         }
     };
+    let mut feedback = feedback;
+    if hushed {
+        if let Some(id) = feedback.take() {
+            audio::stop_ring(&agent.session, id).await;
+        }
+    }
     if !still_ringing {
         // It ended while we were setting up.
         stop_alerting(agent, feedback, note).await;
@@ -242,6 +250,28 @@ async fn ringing(agent: &Arc<Agent>, key: &str) {
     if settings.show_incoming_call_page && !silenced && !card {
         agent.cfg.launcher.launch(&["omaphone", "--incoming", key]);
     }
+}
+
+/// Stop the ringtone and leave the call ringing. Says whether a call that
+/// rings aloud was there.
+pub async fn silence_ring(agent: &Agent) -> bool {
+    let (found, playing) = {
+        let mut calls = agent.calls.lock().unwrap();
+        let mut found = false;
+        let mut playing = Vec::new();
+        for t in calls.values_mut() {
+            if t.info.is_ringing_in() && !t.silenced && !t.hushed {
+                found = true;
+                t.hushed = true;
+                playing.extend(t.feedback.take());
+            }
+        }
+        (found, playing)
+    };
+    for id in playing {
+        audio::stop_ring(&agent.session, id).await;
+    }
+    found
 }
 
 async fn stop_alerting(agent: &Agent, feedback: Option<u32>, note: Option<u32>) {

@@ -10,6 +10,7 @@
 //! | --- | --- | --- |
 //! | `Dial(s number) -> s id` | method | refuses emergency numbers until §3.3 of the plan passes (`...Error.EmergencyUnsupported`) |
 //! | `Answer(s id)`, `Decline(s id)`, `Hangup(s id)` | methods | `Hangup("")` ends every call |
+//! | `SilenceRing() -> b` | method | stops the ringtone, the call rings on; false when none was ringing aloud |
 //! | `SendDtmf(s id, s keys)` | method | `0-9 * #` |
 //! | `SetMute(b)`, `SetRoute(s)` | methods | through callaudiod when it runs; recorded only until call audio (T4) |
 //! | `ListCalls() -> a(sssssxx)` | method | [`CallInfo`] for every call the modem has |
@@ -173,6 +174,8 @@ pub trait Phone1 {
     fn set_mute(&self, mute: bool) -> zbus::Result<()>;
     fn set_route(&self, route: &str) -> zbus::Result<()>;
     fn list_calls(&self) -> zbus::Result<Vec<CallInfo>>;
+    /// Stop the ringtone, the call rings on; false when none was ringing aloud.
+    fn silence_ring(&self) -> zbus::Result<bool>;
     fn mark_missed_seen(&self) -> zbus::Result<()>;
 
     #[zbus(property)]

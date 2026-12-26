@@ -160,6 +160,14 @@ impl Phone {
         calls::list(&self.agent)
     }
 
+    async fn silence_ring(&self) -> Result<bool, PhoneError> {
+        let a = self.agent.clone();
+        Ok(self
+            .agent
+            .on_runtime(async move { calls::silence_ring(&a).await })
+            .await)
+    }
+
     async fn mark_missed_seen(
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
