@@ -702,3 +702,52 @@ async fn do_not_disturb_silences_all_but_starred() {
     std::fs::write(&dnd, "{\"version\": 3, \"dnd\": false}\n").unwrap();
     assert!(r.phone.silenced_calls().await.unwrap().is_empty());
 }
+
+/// A feedbackd that records what it is asked.
+#[derive(Clone, Default)]
+struct Feedback {
+    timeouts: Arc<Mutex<Vec<i32>>>,
+    ended: Arc<Mutex<Vec<u32>>>,
+}
+
+#[zbus::interface(name = "org.sigxcpu.Feedback")]
+impl Feedback {
+    fn trigger_feedback(
+        &self,
+        _app_id: String,
+        _event: String,
+        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        timeout: i32,
+    ) -> u32 {
+        self.timeouts.lock().unwrap().push(timeout);
+        7
+    }
+
+    fn end_feedback(&self, id: u32) {
+        self.ended.lock().unwrap().push(id);
+    }
+}
+
+#[tokio::test]
+async fn a_call_rings_until_it_is_ended() {
+    let r = rig().await;
+    let f = Feedback::default();
+    let feedbackd = r._session.connect().await.unwrap();
+    feedbackd
+        .object_server()
+        .at("/org/sigxcpu/Feedback", f.clone())
+        .await
+        .unwrap();
+    feedbackd
+        .request_name("org.sigxcpu.Feedback")
+        .await
+        .unwrap();
+
+    let path = r.modem.ring(FRIEND).await.unwrap();
+    // feedbackd repeats an event with a timeout of 0, and plays it once with -1.
+    eventually(|| async { *f.timeouts.lock().unwrap() == vec![0] }).await;
+    eventually(|| async { !r.launched().is_empty() }).await;
+    assert!(f.ended.lock().unwrap().is_empty());
+    r.phone.decline(path.as_str()).await.unwrap();
+    eventually(|| async { *f.ended.lock().unwrap() == vec![7] }).await;
+}

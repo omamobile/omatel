@@ -64,7 +64,8 @@ pub async fn ring(session: &Connection) -> Option<u32> {
             "org.omamobile.Phone",
             "phone-incoming-call",
             HashMap::new(),
-            -1,
+            // 0 repeats until it is ended; -1 plays the ringtone (1.5 s) once.
+            0,
         )
         .await
     {
