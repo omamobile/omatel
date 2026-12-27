@@ -64,8 +64,11 @@ pub async fn ring(session: &Connection) -> Option<u32> {
             "org.omamobile.Phone",
             "phone-incoming-call",
             HashMap::new(),
-            // 0 repeats until it is ended; -1 plays the ringtone (1.5 s) once.
-            0,
+            // Seconds to repeat for, unless it is ended first; -1 plays the
+            // ringtone (1.5 s) once and 0 never stops by itself. The network
+            // gives an unanswered call up within about a minute, and a modem
+            // can fail to report that end (omamobile#729).
+            120,
         )
         .await
     {

@@ -744,8 +744,8 @@ async fn a_call_rings_until_it_is_ended() {
         .unwrap();
 
     let path = r.modem.ring(FRIEND).await.unwrap();
-    // feedbackd repeats an event with a timeout of 0, and plays it once with -1.
-    eventually(|| async { *f.timeouts.lock().unwrap() == vec![0] }).await;
+    // feedbackd repeats an event for a timeout above 0, and plays it once with -1.
+    eventually(|| async { *f.timeouts.lock().unwrap() == vec![120] }).await;
     eventually(|| async { !r.launched().is_empty() }).await;
     assert!(f.ended.lock().unwrap().is_empty());
     r.phone.decline(path.as_str()).await.unwrap();
