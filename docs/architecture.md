@@ -12,8 +12,8 @@ use the crates as git dependencies pinned to an omatel release tag.
         └──────────────┬─────────────────┘
                        │ session bus: org.omamobile.Phone1, org.omamobile.Messages1
                 omatel-agent ── org.freedesktop.Notifications (inline reply)
-                       │      ── feedbackd (ring), callaudiod (route, mute)
-                       │ system bus: org.freedesktop.ModemManager1
+                       │      ── feedbackd (ring), callaudiod or pactl profile (route, mute)
+                       │ system bus: org.freedesktop.ModemManager1, net.catcrafts.IMS1 (optional imsd)
         omamobile-mmd (Omamobile)  or  ModemManager (elsewhere)
                        │
                 omamobile-sitd ── the modem
@@ -222,3 +222,22 @@ client (`apps/omatel-agent/src/mms.rs`):
   notifications (T5).**
 - **Hold, swap, conference and USSD (T8).**
 - **CardDAV sync:** an external vdir sync tool.
+
+## Optional IMS call backend and call-audio profile
+
+- **IMS calls (`net.catcrafts.IMS1`).** When `imsd` is on the system bus
+  and holds an IMS registration (unless `OMATEL_IMS=0`), `omatel-agent`
+  places outgoing calls over IMS and tracks incoming IMS calls alongside
+  ModemManager calls. National numbers are converted to E.164 using the
+  phone's region (`number::to_e164`), leaving short codes and `*`/`#`
+  service codes untouched. When `imsd` is absent, unregistered, or refuses
+  `Dial` with a D-Bus error, outgoing calls fall back to ModemManager; a
+  `Dial` reply timeout or transport drop does not fall back to avoid
+  double-dialing.
+- **Call-audio profile fallback (`OMATEL_CALL_PROFILE`).** When
+  `callaudiod` is not running and `OMATEL_CALL_PROFILE` names a PipeWire
+  card profile, `omatel-agent` switches the card to that profile via
+  `pactl` on answer or dial (before `imsd` starts media), saves the
+  replaced profile under `$XDG_RUNTIME_DIR/omatel/call-profile`, leaves
+  any profile chosen during the call alone, and restores the saved profile
+  after the last call or after a restart.

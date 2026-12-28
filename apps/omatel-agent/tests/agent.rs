@@ -85,6 +85,8 @@ async fn rig_with(locked: bool, inline_reply: bool) -> Rig {
         dnd_path: dir.path().join("omarchy/notifications.json"),
         mms_units: Vec::new(),
         mms_timeout: Duration::from_secs(2),
+        ims: false,
+        call_profile: None,
     };
     let sys = system.connect().await.unwrap();
     let ses = session.connect().await.unwrap();
@@ -612,6 +614,8 @@ async fn modem_appearing_later_and_open_conversation() {
         dnd_path: dir.path().join("omarchy/notifications.json"),
         mms_units: Vec::new(),
         mms_timeout: Duration::from_secs(2),
+        ims: false,
+        call_profile: None,
     };
     let (sys, ses) = (
         system.connect().await.unwrap(),

@@ -10,6 +10,7 @@
 
 pub mod bus;
 pub mod demo;
+pub mod ims;
 pub mod mm;
 pub mod mmsd;
 pub mod notifications;

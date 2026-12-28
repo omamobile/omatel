@@ -24,6 +24,7 @@
 mod audio;
 mod calls;
 mod iface;
+mod ims;
 mod metadata;
 mod mms;
 mod sms;
@@ -44,6 +45,7 @@ use omatel_store::{BlockList, CallLog, MessageStore};
 use zbus::zvariant::OwnedObjectPath;
 use zbus::Connection;
 
+pub use audio::CallProfile;
 pub use util::Launcher;
 
 /// How the agent finds out whether the phone is locked (for notification
@@ -76,6 +78,10 @@ pub struct Config {
     pub mms_units: Vec<PathBuf>,
     /// How long mmsd-tng may take to answer when a message is sent.
     pub mms_timeout: Duration,
+    /// Follow imsd (`net.catcrafts.IMS1`) on the system bus for VoLTE calls.
+    pub ims: bool,
+    /// Card profile to switch to during calls when callaudiod isn't running.
+    pub call_profile: Option<CallProfile>,
 }
 
 impl Config {
@@ -92,15 +98,24 @@ impl Config {
                 .join(".local/state/omarchy/notifications.json"),
             mms_units: mms::unit_paths(),
             mms_timeout: Duration::from_secs(30),
+            ims: std::env::var("OMATEL_IMS").as_deref() != Ok("0"),
+            call_profile: CallProfile::from_environment(),
         }
     }
+}
+
+/// Which telephony service owns a tracked call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Backend {
+    Modem(OwnedObjectPath),
+    Ims(String),
 }
 
 /// A call the agent follows.
 #[derive(Debug, Clone)]
 pub(crate) struct Tracked {
     pub info: CallInfo,
-    pub path: OwnedObjectPath,
+    pub backend: Backend,
     /// Declined here (logged as rejected rather than missed).
     pub declined: bool,
     /// From a blocked number: hung up, logged, never shown.
@@ -147,6 +162,7 @@ pub struct Agent {
     pub(crate) contacts: Mutex<AddressBook>,
     pub(crate) notifier: Notifier,
     pub(crate) modem: Mutex<Option<ModemHandle>>,
+    pub(crate) ims: Mutex<ims::ImsState>,
     pub(crate) calls: Mutex<HashMap<String, Tracked>>,
     pub(crate) notes: Mutex<Notes>,
     pub(crate) modem_state: Mutex<String>,
@@ -236,6 +252,22 @@ impl Agent {
         self.modem.lock().unwrap().clone()
     }
 
+    /// imsd's proxy while it runs and holds an IMS registration.
+    pub(crate) fn ims_for_calls(&self) -> Option<mm::ims::ImsProxy<'static>> {
+        let s = self.ims.lock().unwrap();
+        if s.registered {
+            s.proxy.clone()
+        } else {
+            None
+        }
+    }
+
+    /// imsd's proxy whenever it is on the bus (for hanging up or answering
+    /// an existing IMS call even if registration just dropped).
+    pub(crate) fn ims_proxy(&self) -> Option<mm::ims::ImsProxy<'static>> {
+        self.ims.lock().unwrap().proxy.clone()
+    }
+
     pub(crate) fn emergency_numbers(&self) -> Vec<String> {
         let mut out: Vec<String> = number::FIXED_EMERGENCY
             .iter()
@@ -310,6 +342,7 @@ pub async fn start(
         contacts: Mutex::new(contacts),
         notifier,
         modem: Mutex::new(None),
+        ims: Mutex::new(ims::ImsState::default()),
         calls: Mutex::new(HashMap::new()),
         notes: Mutex::new(Notes::default()),
         modem_state: Mutex::new("no-modem".into()),
@@ -330,6 +363,10 @@ pub async fn start(
     tokio::spawn(iface::notification_events(agent.clone()));
     tokio::spawn(mms::watch(agent.clone()));
     tokio::spawn(mms::sweep_files_now_and_then(agent.clone()));
+    if agent.cfg.ims {
+        tokio::spawn(ims::watch(agent.clone()));
+    }
+    audio::restore_after_start(agent.clone());
     tracing::info!("serving org.omamobile.Phone1 and org.omamobile.Messages1");
     Ok(agent)
 }
@@ -524,8 +561,15 @@ async fn refresh_emergency(agent: &Agent, modem: &mm::ModemProxy<'static>) {
 
 async fn detach(agent: &Arc<Agent>) {
     *agent.modem.lock().unwrap() = None;
-    // Calls on a modem that went away have ended.
-    let paths: Vec<String> = agent.calls.lock().unwrap().keys().cloned().collect();
+    // Calls on a modem that went away have ended (IMS calls stay).
+    let paths: Vec<String> = agent
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, t)| matches!(t.backend, Backend::Modem(_)))
+        .map(|(k, _)| k.clone())
+        .collect();
     for p in paths {
         calls::ended(agent, &p, mm::call_reason::ERROR).await;
     }
