@@ -12,8 +12,9 @@
 //! restores a profile left behind when no call shows up, and keeps the
 //! call profile when it finds the call still active (and switches to it
 //! for a call it finds active); a profile chosen
-//! during the call is left alone; and nothing but the card profile is
-//! ever touched (no volume, no mute).
+//! during the call is left alone; speaker, headset and mute follow the
+//! agent's call list with PipeWire's full profile names; `pactl` errors
+//! are not swallowed; and volumes are never touched.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,18 +30,33 @@ const FRIEND: &str = "+12025550100";
 const CARD: &str = "alsa_card.platform-sound";
 const SPEAKER: &str = "HiFi (Mic, Speaker)";
 const EARPIECE: &str = "HiFi (Earpiece, Mic)";
+const HEADPHONES: &str = "HiFi (Headphones, Mic)";
+const HEADSET: &str = "HiFi (Headphones, Headset)";
+const VC_SPEAKER: &str = "Voice Call (Mic, Speaker)";
+const VC_EARPIECE: &str = "Voice Call (Earpiece, Mic)";
+const VC_HEADPHONES: &str = "Voice Call (Headphones, Mic)";
+const VC_HEADSET: &str = "Voice Call (Headphones, Headset)";
 
-/// A `pactl` with one card: `-f json list cards` and `set-card-profile`.
+/// A `pactl` with one card: `-f json list cards`, `set-card-profile` and
+/// `set-source-mute`. Headphones profiles become available when
+/// `$d/headphones` exists. `$d/fail` makes every command fail.
 fn fake_pactl(dir: &Path, active: &str) -> PathBuf {
     std::fs::write(dir.join("active"), active).unwrap();
+    std::fs::write(dir.join("mute"), "0").unwrap();
     let script = dir.join("pactl");
     let body = format!(
         r#"#!/bin/sh
 d='{d}'
 echo "$*" >> "$d/log"
+if [ -e "$d/fail" ]; then
+  echo "pactl: connection refused" >&2
+  exit 1
+fi
 if [ "$1 $2 $3 $4" = "-f json list cards" ]; then
   a=$(cat "$d/active")
-  printf '[{{"index":47,"name":"{CARD}","active_profile":"%s","profiles":{{"off":{{"available":true}},"HiFi (Headphones, Mic)":{{"available":false}},"{SPEAKER}":{{"available":true}},"{EARPIECE}":{{"available":true}}}}}}]' "$a"
+  hp=false
+  [ -e "$d/headphones" ] && hp=true
+  printf '[{{"index":47,"name":"{CARD}","active_profile":"%s","profiles":{{"off":{{"available":true}},"{HEADPHONES}":{{"available":%s}},"{HEADSET}":{{"available":%s}},"{SPEAKER}":{{"available":true}},"{EARPIECE}":{{"available":true}},"{VC_HEADPHONES}":{{"available":%s}},"{VC_HEADSET}":{{"available":%s}},"{VC_SPEAKER}":{{"available":true}},"{VC_EARPIECE}":{{"available":true}}}}}}]' "$a" "$hp" "$hp" "$hp" "$hp"
   exit 0
 fi
 if [ "$1" = set-card-profile ] && [ "$2" = "{CARD}" ]; then
@@ -48,6 +64,11 @@ if [ "$1" = set-card-profile ] && [ "$2" = "{CARD}" ]; then
   printf '%s' "$3" > "$d/active"
   exit 0
 fi
+if [ "$1" = set-source-mute ] && [ "$2" = "@DEFAULT_SOURCE@" ]; then
+  printf '%s' "$3" > "$d/mute"
+  exit 0
+fi
+echo "pactl: unexpected invocation: $*" >&2
 exit 1
 "#,
         d = dir.display()
@@ -93,6 +114,10 @@ impl Rig {
             .collect()
     }
 
+    fn mute(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("mute")).unwrap()
+    }
+
     async fn call_is(&self, id: &str, state: &str) {
         eventually(|| async {
             self.phone
@@ -107,12 +132,17 @@ impl Rig {
 }
 
 async fn rig(before: Before) -> Rig {
+    rig_with_profile(before, EARPIECE).await
+}
+
+async fn rig_with_profile(before: Before, profile: &str) -> Rig {
     let system = PrivateBus::start().unwrap();
     let session = PrivateBus::start().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("run/omatel/call-profile");
     let left_over = matches!(before, Before::LeftOver | Before::LeftOverInCall);
-    let pactl = fake_pactl(dir.path(), if left_over { EARPIECE } else { SPEAKER });
+    let initial = if left_over { profile } else { SPEAKER };
+    let pactl = fake_pactl(dir.path(), initial);
     if left_over {
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         std::fs::write(&state, format!("{CARD}\n{SPEAKER}\n")).unwrap();
@@ -141,7 +171,7 @@ async fn rig(before: Before) -> Rig {
         mms_timeout: Duration::from_secs(2),
         ims: true,
         call_profile: Some(CallProfile {
-            profile: EARPIECE.into(),
+            profile: profile.into(),
             pactl,
             state: state.clone(),
             settle: Duration::from_millis(700),
@@ -209,6 +239,22 @@ fn only_profiles(log: &[String]) {
     }
 }
 
+fn only_profiles_or_mute(log: &[String]) {
+    for l in log {
+        assert!(
+            l == "-f json list cards"
+                || l.starts_with(&format!("set-card-profile {CARD} "))
+                || l.starts_with("set-source-mute @DEFAULT_SOURCE@ "),
+            "unexpected pactl call: {l}"
+        );
+        assert!(
+            !l.contains("truncated") && !l.contains("Voice Call (Earpiece)")
+                || l.contains("Voice Call (Earpiece, Mic)"),
+            "truncated profile name: {l}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn ims_call_uses_the_earpiece_and_restores() {
     let r = rig(Before::Nothing).await;
@@ -219,9 +265,10 @@ async fn ims_call_uses_the_earpiece_and_restores() {
     r.phone.answer(&id).await.unwrap();
     r.call_is(&id, "active").await;
     eventually(|| async { r.active() == EARPIECE }).await;
-    assert_eq!(
-        std::fs::read_to_string(&r.state).unwrap(),
-        format!("{CARD}\n{SPEAKER}\n")
+    let saved = std::fs::read_to_string(&r.state).unwrap();
+    assert!(
+        saved.starts_with(&format!("{CARD}\n{SPEAKER}\n")),
+        "saved state keeps the replaced profile: {saved:?}"
     );
     r.ims.remote_hangup(&uni).await.unwrap();
     eventually(|| async { r.active() == SPEAKER }).await;
@@ -335,9 +382,10 @@ async fn restarted_agent_in_a_call_keeps_the_earpiece() {
     // Past the settle time: still the call profile, the original kept.
     tokio::time::sleep(Duration::from_millis(900)).await;
     assert_eq!(r.active(), EARPIECE);
-    assert_eq!(
-        std::fs::read_to_string(&r.state).unwrap(),
-        format!("{CARD}\n{SPEAKER}\n")
+    let saved = std::fs::read_to_string(&r.state).unwrap();
+    assert!(
+        saved.starts_with(&format!("{CARD}\n{SPEAKER}\n")),
+        "saved state keeps the replaced profile: {saved:?}"
     );
     let uni = calls[0].id.trim_start_matches("ims:").to_string();
     r.ims.remote_hangup(&uni).await.unwrap();
@@ -469,4 +517,160 @@ async fn callaudiod_keeps_active_only_timing() {
     eventually(|| async { *modes.lock().unwrap() == vec![1, 0] }).await;
     // Fallback pactl was never touched while callaudiod owned the name.
     assert!(r.pactl_log().is_empty());
+}
+
+#[tokio::test]
+async fn fallback_routing_is_available_without_callaudiod() {
+    let r = rig(Before::Nothing).await;
+    assert!(r.phone.audio_routing().await.unwrap());
+}
+
+#[tokio::test]
+async fn speaker_and_earpiece_use_full_profile_names() {
+    let r = rig(Before::Nothing).await;
+    let uni = r.ims.ring(FRIEND).await.unwrap();
+    let id = format!("ims:{uni}");
+    r.call_is(&id, "ringing-in").await;
+    r.phone.answer(&id).await.unwrap();
+    r.call_is(&id, "active").await;
+    eventually(|| async { r.active() == EARPIECE }).await;
+    r.phone.set_route("speaker").await.unwrap();
+    eventually(|| async { r.active() == SPEAKER }).await;
+    assert_eq!(r.phone.route().await.unwrap(), "speaker");
+    r.phone.set_route("earpiece").await.unwrap();
+    eventually(|| async { r.active() == EARPIECE }).await;
+    r.ims.remote_hangup(&uni).await.unwrap();
+    eventually(|| async { r.active() == SPEAKER }).await;
+    eventually(|| async { !r.state.exists() }).await;
+}
+
+#[tokio::test]
+async fn mute_and_unmute_use_pactl_and_restore_on_hangup() {
+    let r = rig(Before::Nothing).await;
+    let path = r.modem.ring(FRIEND).await.unwrap();
+    let id = path.to_string();
+    r.call_is(&id, "ringing-in").await;
+    r.phone.answer(&id).await.unwrap();
+    eventually(|| async { r.active() == EARPIECE }).await;
+    r.phone.set_mute(true).await.unwrap();
+    eventually(|| async { r.mute() == "1" }).await;
+    assert!(r.phone.muted().await.unwrap());
+    r.phone.set_mute(false).await.unwrap();
+    eventually(|| async { r.mute() == "0" }).await;
+    r.phone.set_mute(true).await.unwrap();
+    eventually(|| async { r.mute() == "1" }).await;
+    r.modem.remote_hangup(&path).await.unwrap();
+    eventually(|| async { r.active() == SPEAKER }).await;
+    eventually(|| async { r.mute() == "0" }).await;
+    eventually(|| async { !r.phone.muted().await.unwrap() }).await;
+    only_profiles_or_mute(&r.pactl_log());
+}
+
+#[tokio::test]
+async fn headset_jack_selects_headphones_profile() {
+    let r = rig(Before::Nothing).await;
+    std::fs::write(r.dir.path().join("headphones"), "").unwrap();
+    let uni = r.ims.ring(FRIEND).await.unwrap();
+    let id = format!("ims:{uni}");
+    r.call_is(&id, "ringing-in").await;
+    r.phone.answer(&id).await.unwrap();
+    eventually(|| async { r.active() == HEADSET || r.active() == HEADPHONES }).await;
+    r.ims.remote_hangup(&uni).await.unwrap();
+    eventually(|| async { r.active() == SPEAKER }).await;
+}
+
+#[tokio::test]
+async fn voice_call_profiles_use_the_full_pipewire_names() {
+    let r = rig_with_profile(Before::Nothing, VC_EARPIECE).await;
+    let uni = r.ims.ring(FRIEND).await.unwrap();
+    let id = format!("ims:{uni}");
+    r.call_is(&id, "ringing-in").await;
+    r.phone.answer(&id).await.unwrap();
+    eventually(|| async { r.active() == VC_EARPIECE }).await;
+    r.phone.set_route("speaker").await.unwrap();
+    eventually(|| async { r.active() == VC_SPEAKER }).await;
+    assert!(
+        r.pactl_log()
+            .iter()
+            .any(|l| l == &format!("set-card-profile {CARD} {VC_SPEAKER}")),
+        "{:?}",
+        r.pactl_log()
+    );
+    assert!(
+        !r.pactl_log()
+            .iter()
+            .any(|l| l.contains("Voice Call (Speaker)")
+                || l.contains("Voice Call (Earpiece)") && !l.contains("Mic")),
+        "{:?}",
+        r.pactl_log()
+    );
+    r.ims.remote_hangup(&uni).await.unwrap();
+    eventually(|| async { r.active() == SPEAKER }).await;
+}
+
+#[tokio::test]
+async fn modem_and_ims_calls_share_the_profile_until_the_last_ends() {
+    let r = rig(Before::Nothing).await;
+    let uni = r.ims.ring(FRIEND).await.unwrap();
+    let ims_id = format!("ims:{uni}");
+    r.call_is(&ims_id, "ringing-in").await;
+    r.phone.answer(&ims_id).await.unwrap();
+    eventually(|| async { r.active() == EARPIECE }).await;
+    let path = r.modem.ring("+12025550101").await.unwrap();
+    r.call_is(path.as_str(), "ringing-in").await;
+    r.ims.remote_hangup(&uni).await.unwrap();
+    eventually(|| async {
+        r.phone
+            .list_calls()
+            .await
+            .unwrap()
+            .iter()
+            .all(|c| c.id != ims_id)
+    })
+    .await;
+    assert_eq!(
+        r.active(),
+        EARPIECE,
+        "the modem call still holds the profile"
+    );
+    r.phone.answer(path.as_str()).await.unwrap();
+    r.modem.remote_hangup(&path).await.unwrap();
+    eventually(|| async { r.active() == SPEAKER }).await;
+}
+
+#[tokio::test]
+async fn pactl_errors_are_not_swallowed() {
+    let r = rig(Before::Nothing).await;
+    std::fs::write(r.dir.path().join("fail"), "").unwrap();
+    let uni = r.ims.ring(FRIEND).await.unwrap();
+    let id = format!("ims:{uni}");
+    r.call_is(&id, "ringing-in").await;
+    r.phone.answer(&id).await.unwrap();
+    r.call_is(&id, "active").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.active(), SPEAKER, "a failed pactl must not look switched");
+    assert!(
+        r.pactl_log()
+            .iter()
+            .any(|l| l.contains("list cards") || l.starts_with("set-card-profile")),
+        "{:?}",
+        r.pactl_log()
+    );
+    r.ims.remote_hangup(&uni).await.unwrap();
+}
+
+#[tokio::test]
+async fn speaker_route_restores_the_previous_profile_on_hangup() {
+    let r = rig(Before::Nothing).await;
+    let uni = r.ims.ring(FRIEND).await.unwrap();
+    let id = format!("ims:{uni}");
+    r.call_is(&id, "ringing-in").await;
+    r.phone.answer(&id).await.unwrap();
+    eventually(|| async { r.active() == EARPIECE }).await;
+    r.phone.set_route("speaker").await.unwrap();
+    eventually(|| async { r.active() == SPEAKER }).await;
+    r.ims.remote_hangup(&uni).await.unwrap();
+    eventually(|| async { r.active() == SPEAKER }).await;
+    eventually(|| async { !r.state.exists() }).await;
+    eventually(|| async { r.phone.route().await.unwrap() == "earpiece" }).await;
 }

@@ -126,7 +126,7 @@ impl Phone {
         mute: bool,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), PhoneError> {
-        let applied = audio::set_mute(&self.agent.session, mute).await;
+        let applied = audio::set_mute(&self.agent, mute).await;
         tracing::info!(mute, applied, "microphone mute");
         *self.agent.muted.lock().unwrap() = mute;
         self.muted_changed(&emitter).await?;
@@ -145,8 +145,7 @@ impl Phone {
             )));
         }
         let applied = match route {
-            "speaker" => audio::set_speaker(&self.agent.session, true).await,
-            "earpiece" => audio::set_speaker(&self.agent.session, false).await,
+            "speaker" | "earpiece" => audio::set_route(&self.agent, route).await,
             // Bluetooth headset calls come with the PipeWire rebuild (Q10).
             _ => false,
         };
@@ -184,7 +183,7 @@ impl Phone {
 
     #[zbus(property)]
     async fn audio_routing(&self) -> bool {
-        audio::routing_available(&self.agent.session).await
+        audio::routing_available(&self.agent).await
     }
 
     #[zbus(property)]

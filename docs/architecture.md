@@ -12,7 +12,7 @@ use the crates as git dependencies pinned to an omatel release tag.
         └──────────────┬─────────────────┘
                        │ session bus: org.omamobile.Phone1, org.omamobile.Messages1
                 omatel-agent ── org.freedesktop.Notifications (inline reply)
-                       │      ── feedbackd (ring), callaudiod or pactl profile (route, mute)
+                       │      ── feedbackd (ring), callaudiod or pactl profile (route, mute, speaker, headset)
                        │ system bus: org.freedesktop.ModemManager1, net.catcrafts.IMS1 (optional imsd)
         omamobile-mmd (Omamobile)  or  ModemManager (elsewhere)
                        │
@@ -103,9 +103,11 @@ instead. This stays until the telephony plan's emergency tests (§3.3)
 pass on a carrier.
 
 **Call audio** belongs to phase T4. SetMute and SetRoute go to callaudiod
-when it runs (`AudioRouting` is then true). Until then the agent records
-the choice and reports it, and the in-call screen says that routing
-arrives with call audio support.
+when it runs (`AudioRouting` is then true). Without callaudiod, when
+`OMATEL_CALL_PROFILE` is set, the agent applies mute and the route
+through `pactl` as well (`AudioRouting` is then true). Otherwise the
+agent records the choice and reports it, and the in-call screen says
+that routing arrives with call audio support.
 
 ## Messages
 
@@ -240,4 +242,10 @@ client (`apps/omatel-agent/src/mms.rs`):
   `pactl` on answer or dial (before `imsd` starts media), saves the
   replaced profile under `$XDG_RUNTIME_DIR/omatel/call-profile`, leaves
   any profile chosen during the call alone, and restores the saved profile
-  after the last call or after a restart.
+  after the last call or after a restart. Speaker, headset and mute use
+  the same fallback: PipeWire profile names include every UCM device
+  (`Voice Call (Earpiece, Mic)`, `Voice Call (Mic, Speaker)`,
+  `Voice Call (Headphones, Headset)`), headset availability comes from
+  those profiles (the Headphones devices use `JackControl "Headphone
+  Jack"`), and `pactl` errors are reported. The agent's unified call
+  list (ModemManager and `imsd`) is the only call-state source.
