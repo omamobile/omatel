@@ -12,7 +12,8 @@
 //! | `Answer(s id)`, `Decline(s id)`, `Hangup(s id)` | methods | `Hangup("")` ends every call |
 //! | `SilenceRing() -> b` | method | stops the ringtone, the call rings on; false when none was ringing aloud |
 //! | `SendDtmf(s id, s keys)` | method | `0-9 * #` |
-//! | `SetMute(b)`, `SetRoute(s)` | methods | through callaudiod when it runs; recorded only until call audio (T4) |
+//! | `SetMute(b)` | method | through callaudiod; fails if callaudiod gave no answer, or refused and `Muted` isn't as asked |
+//! | `SetRoute(s)` | method | through callaudiod when it runs; recorded only until call audio (T4) |
 //! | `ListCalls() -> a(sssssxx)` | method | [`CallInfo`] for every call the modem has |
 //! | `MarkMissedSeen()` | method | clears the missed-call badge and notification |
 //! | `Muted b`, `Route s`, `AudioRouting b`, `ModemState s`, `EmergencyNumbers as`, `MissedCalls u` | properties | |

@@ -25,7 +25,7 @@ use the crates as git dependencies pinned to an omatel release tag.
   ordinary GTK applications and start only when opened. The agent's API
   is the contract with the apps and with the shell; `omatel-api`
   documents it:
-  - **`org.omamobile.Phone1`:** Dial, Answer, Decline, Hangup, SendDtmf,
+  - **`org.omamobile.Phone1`:** Dial, Answer, Decline, Hangup, SilenceRing, SendDtmf,
     SetMute, SetRoute, ListCalls, MarkMissedSeen; the IncomingCall,
     CallStateChanged and CallLogChanged signals; and the ModemState,
     EmergencyNumbers, Muted, Route, AudioRouting and MissedCalls
@@ -104,8 +104,13 @@ pass on a carrier.
 
 **Call audio** belongs to phase T4. SetMute and SetRoute go to callaudiod
 when it runs (`AudioRouting` is then true). Until then the agent records
-the choice and reports it, and the in-call screen says that routing
-arrives with call audio support.
+the route and reports it, and the in-call screen says that routing
+arrives with call audio support. The microphone is different: `Muted` is
+true only after callaudiod said that it muted it. If it refuses, doesn't
+answer or doesn't run, SetMute fails and `Muted` stays or becomes false,
+or stays true if callaudiod refused to open it again. `Muted` is
+announced after every request, so an app that moved its button puts it
+back.
 
 ## Messages
 

@@ -242,10 +242,18 @@ impl CallLog {
         Ok(())
     }
 
-    /// Numbers called or calling most often, for suggestions.
+    /// Numbers called or calling most often, for suggestions: the key, the
+    /// number as it was last dialed (as it last called, if it never was), and
+    /// how often. Last dialed, so that a call placed from here hides the
+    /// caller's number again if that call did.
     pub fn frequent(&self, limit: usize) -> Result<Vec<(String, String, i64)>> {
         let mut st = self.conn.prepare(
-            "SELECT number, max(raw_number), count(*) AS n FROM calls
+            "SELECT number,
+                    (SELECT c.raw_number FROM calls c
+                     WHERE c.number = calls.number
+                       AND c.outcome IN ('answered', 'unanswered')
+                     ORDER BY c.direction = 'out' DESC, c.started_at DESC, c.id DESC LIMIT 1),
+                    count(*) AS n FROM calls
              WHERE outcome IN ('answered', 'unanswered')
              GROUP BY number ORDER BY n DESC, max(started_at) DESC LIMIT ?1",
         )?;
@@ -417,6 +425,23 @@ mod tests {
         }
         let log = CallLog::open(&p).unwrap();
         assert_eq!(log.favorites_order().unwrap(), vec!["a"]);
+    }
+
+    #[test]
+    fn frequent_gives_the_number_as_last_dialed() {
+        let log = CallLog::open_in_memory().unwrap();
+        let add = |raw: &str, dir, at| {
+            let mut c = call("+12025550100", dir, CallOutcome::Answered, at);
+            c.raw_number = raw.into();
+            log.insert(&c).unwrap();
+        };
+        add("+12025550100", CallDirection::In, 1000);
+        assert_eq!(log.frequent(5).unwrap()[0].1, "+12025550100");
+        add("(202) 555-0100", CallDirection::Out, 2000);
+        add("#31#+12025550100", CallDirection::Out, 3000);
+        add("+12025550100", CallDirection::In, 4000);
+        let f = log.frequent(5).unwrap();
+        assert_eq!(f, [("+12025550100".into(), "#31#+12025550100".into(), 4)]);
     }
 
     #[test]

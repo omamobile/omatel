@@ -7,8 +7,9 @@
 //! - **callaudiod** (`org.mobian_project.CallAudio`) switches the audio
 //!   profile for a call, the speaker and the microphone mute. It belongs
 //!   to the call-audio phase (T4 of the telephony plan: earpiece mode, the
-//!   UCM verb, callaudiod). Until it runs, mute and the route are recorded
-//!   and reported, but change nothing (`AudioRouting` is false).
+//!   UCM verb, callaudiod). Until it runs, the route is recorded and
+//!   reported, but changes nothing (`AudioRouting` is false), and the
+//!   microphone can't be muted.
 
 use std::collections::HashMap;
 
@@ -103,13 +104,20 @@ pub async fn call_mode(session: &Connection, on: bool) {
     }
 }
 
-pub async fn set_mute(session: &Connection, mute: bool) -> bool {
+/// Mute the microphone or open it again. `Some(true)` if callaudiod did
+/// it, `Some(false)` if it refused and nothing changed, `None` if there is
+/// no answer: then nobody knows what the microphone does.
+pub async fn set_mute(session: &Connection, mute: bool) -> Option<bool> {
     if !routing_available(session).await {
-        return false;
+        return None;
     }
-    match CallAudioProxy::new(session).await {
-        Ok(p) => p.mute_mic(mute).await.unwrap_or(false),
-        Err(_) => false,
+    let p = CallAudioProxy::new(session).await.ok()?;
+    match p.mute_mic(mute).await {
+        Ok(applied) => Some(applied),
+        Err(e) => {
+            tracing::warn!(error = %e, "callaudiod: mute");
+            None
+        }
     }
 }
 
