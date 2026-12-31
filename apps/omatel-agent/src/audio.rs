@@ -12,6 +12,7 @@
 //!   microphone can't be muted.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use zbus::zvariant::Value;
 use zbus::Connection;
@@ -104,10 +105,25 @@ pub async fn call_mode(session: &Connection, on: bool) {
     }
 }
 
+/// How long callaudiod may take to mute the microphone before that is no
+/// answer. The app's button shows the wish until then.
+const MUTE_ANSWER_IN: Duration = Duration::from_secs(3);
+
 /// Mute the microphone or open it again. `Some(true)` if callaudiod did
 /// it, `Some(false)` if it refused and nothing changed, `None` if there is
-/// no answer: then nobody knows what the microphone does.
+/// no answer in time: then nobody knows what the microphone does. Needs
+/// the agent's runtime, for the time limit.
 pub async fn set_mute(session: &Connection, mute: bool) -> Option<bool> {
+    match tokio::time::timeout(MUTE_ANSWER_IN, ask_mute(session, mute)).await {
+        Ok(applied) => applied,
+        Err(_) => {
+            tracing::warn!("callaudiod: no answer to mute");
+            None
+        }
+    }
+}
+
+async fn ask_mute(session: &Connection, mute: bool) -> Option<bool> {
     if !routing_available(session).await {
         return None;
     }

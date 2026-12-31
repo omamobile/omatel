@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A stand-in for callaudiod on a (private) session bus. It does what it
-//! is asked, or with [`MockCallAudio::set_answer`] refuses or fails. What
-//! clients asked for is recorded.
+//! is asked, or with [`MockCallAudio::set_answer`] refuses, fails or never
+//! answers. What clients asked for is recorded.
 
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +20,8 @@ pub enum Answer {
     No,
     /// A D-Bus error: the client can't know what happened.
     Error,
+    /// No answer at all.
+    Never,
 }
 
 #[derive(Default)]
@@ -71,27 +73,29 @@ struct CallAudio {
 }
 
 impl CallAudio {
-    fn answer(&self) -> fdo::Result<bool> {
-        match self.state.lock().unwrap().answer {
+    async fn answer(&self) -> fdo::Result<bool> {
+        let answer = self.state.lock().unwrap().answer;
+        match answer {
             Answer::Yes => Ok(true),
             Answer::No => Ok(false),
             Answer::Error => Err(fdo::Error::Failed("no answer from the sound card".into())),
+            Answer::Never => std::future::pending().await,
         }
     }
 }
 
 #[interface(name = "org.mobian_project.CallAudio")]
 impl CallAudio {
-    fn select_mode(&self, _mode: u32) -> fdo::Result<bool> {
-        self.answer()
+    async fn select_mode(&self, _mode: u32) -> fdo::Result<bool> {
+        self.answer().await
     }
 
-    fn enable_speaker(&self, _enable: bool) -> fdo::Result<bool> {
-        self.answer()
+    async fn enable_speaker(&self, _enable: bool) -> fdo::Result<bool> {
+        self.answer().await
     }
 
-    fn mute_mic(&self, mute: bool) -> fdo::Result<bool> {
+    async fn mute_mic(&self, mute: bool) -> fdo::Result<bool> {
         self.state.lock().unwrap().mutes.push(mute);
-        self.answer()
+        self.answer().await
     }
 }

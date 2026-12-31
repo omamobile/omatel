@@ -926,6 +926,21 @@ async fn muted_only_if_the_microphone_is() {
     assert!(!r.phone.muted().await.unwrap());
     assert!(!announced_muted(&mut changes).await);
     assert_eq!(audio.mutes(), vec![true, true, false, true, false]);
+    // callaudiod hangs: that is no answer either, after a few seconds, and
+    // the next request gets through.
+    for mute in [true, false] {
+        audio.set_answer(Answer::Yes);
+        r.phone.set_mute(true).await.unwrap();
+        assert!(announced_muted(&mut changes).await);
+        audio.set_answer(Answer::Never);
+        let asked = std::time::Instant::now();
+        let limit = Duration::from_secs(10);
+        let answer = tokio::time::timeout(limit, r.phone.set_mute(mute)).await;
+        assert!(answer.expect("SetMute gives up").is_err());
+        assert!(asked.elapsed() >= Duration::from_secs(2));
+        assert!(!r.phone.muted().await.unwrap());
+        assert!(!announced_muted(&mut changes).await);
+    }
 
     // callaudiod ended while the microphone was muted.
     audio.set_answer(Answer::Yes);

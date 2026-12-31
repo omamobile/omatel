@@ -126,7 +126,11 @@ impl Phone {
         mute: bool,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), PhoneError> {
-        let applied = audio::set_mute(&self.agent.session, mute).await;
+        let a = self.agent.clone();
+        let applied = self
+            .agent
+            .on_runtime(async move { audio::set_mute(&a.session, mute).await })
+            .await;
         tracing::info!(mute, ?applied, "microphone mute");
         // This is what callaudiod last said, not a look at the microphone.
         // Without an answer the microphone counts as open.

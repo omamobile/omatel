@@ -107,10 +107,10 @@ when it runs (`AudioRouting` is then true). Until then the agent records
 the route and reports it, and the in-call screen says that routing
 arrives with call audio support. The microphone is different: `Muted` is
 true only after callaudiod said that it muted it. If it refuses, doesn't
-answer or doesn't run, SetMute fails and `Muted` stays or becomes false,
-or stays true if callaudiod refused to open it again. `Muted` is
-announced after every request, so an app that moved its button puts it
-back.
+answer within 3 s or doesn't run, SetMute fails and `Muted` stays or
+becomes false, or stays true if callaudiod refused to open it again.
+`Muted` is announced after every request, so an app that moved its button
+puts it back.
 
 ## Messages
 
