@@ -355,6 +355,11 @@ async fn emergency_numbers_are_refused_and_never_reach_the_modem() {
         "#31##31#112",
         "#31#+112",
         "+#31#112",
+        "##31#112",
+        "*67911",
+        "*82 911",
+        "*67*82911",
+        "*67*911",
     ] {
         let e = r.phone.dial(n).await.unwrap_err();
         assert!(e.to_string().contains("EmergencyUnsupported"), "{n}: {e}");

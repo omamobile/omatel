@@ -246,28 +246,46 @@ pub fn tail_key(raw: &str) -> String {
 /// §10.1.1: 112 and 911 always, and without a SIM also these).
 pub const FIXED_EMERGENCY: &[&str] = &["112", "911", "000", "08", "110", "118", "119", "999"];
 
+/// North America's codes that hide (`*67`) or show (`*82`) the caller's own
+/// number for one call.
+const NANP_CALLER_ID_PREFIXES: [&str; 2] = ["*67", "*82"];
+
+/// What follows the first prefix of a dial string: a caller ID prefix, or a
+/// single +, * or #, which can't hide a number either (`##31#112`).
+fn after_prefix(dial: &str) -> Option<&str> {
+    // `*67*number#` forwards calls when busy (3GPP TS 22.030).
+    if dial.starts_with("*67*") && dial_part(dial).0.trim_end().ends_with('#') {
+        return None;
+    }
+    CALLER_ID_PREFIXES
+        .iter()
+        .chain(&NANP_CALLER_ID_PREFIXES)
+        .chain(&["+", "*", "#"])
+        .find_map(|p| dial.strip_prefix(p))
+}
+
 /// Whether a dial string is an emergency number, against the fixed list
 /// and the modem's (SIM and network) list, also with caller ID prefixes
-/// or a + in front.
+/// or a stray +, * or # in front.
 pub fn is_emergency(dial: &str, modem_list: &[String]) -> bool {
-    // In any order, so that a stray + can't hide the number behind it.
+    let listed = |number: &str| {
+        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+        FIXED_EMERGENCY.contains(&digits.as_str())
+            || modem_list
+                .iter()
+                .any(|e| !digits.is_empty() && e.trim().trim_start_matches('+') == digits)
+    };
+    // The prefixes come in any order: look again after each one.
     let mut rest = dial.trim_start();
-    while let Some(r) = CALLER_ID_PREFIXES
-        .iter()
-        .chain(&["+"])
-        .find_map(|p| rest.strip_prefix(p))
-    {
-        rest = r.trim_start();
+    loop {
+        if listed(dial_part(rest).0) {
+            return true;
+        }
+        match after_prefix(rest) {
+            Some(r) => rest = r.trim_start(),
+            None => return false,
+        }
     }
-    let (number, _) = dial_part(rest);
-    let digits: String = number.chars().filter(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return false;
-    }
-    FIXED_EMERGENCY.contains(&digits.as_str())
-        || modem_list
-            .iter()
-            .any(|e| e.trim().trim_start_matches('+') == digits)
 }
 
 /// The letters on each dialpad key (ITU E.161).
@@ -549,6 +567,58 @@ mod tests {
         }
         assert!(!is_emergency("#31##31#", &sim));
         assert!(!is_emergency("+", &sim));
+    }
+
+    #[test]
+    fn an_emergency_number_is_found_behind_the_north_american_prefixes() {
+        let sim = ["117".to_string(), "67300".to_string()];
+        for p in [
+            "##31#",
+            "**31#",
+            "*#31#",
+            "*67",
+            "*82",
+            "*67 ",
+            "*67+",
+            "+*67",
+            "#*67",
+            "*67*82",
+            "*82 *67 ",
+            "*67#31#",
+            "*67*31#",
+            "#31#*67",
+            "##31#*82+",
+        ] {
+            for n in ["112", "911", "08", "911,1", "117"] {
+                assert!(is_emergency(&format!("{p}{n}"), &sim), "{p}{n}");
+            }
+            for n in ["12025550100", "9110", "9", "100#", ""] {
+                assert!(!is_emergency(&format!("{p}{n}"), &sim), "{p}{n}");
+            }
+        }
+        // Every sequence of up to three prefixes.
+        let one = ["", "*31#", "#31#", "##31#", "*67", "*82", "+", "*", "#"];
+        for a in one {
+            for b in one {
+                for c in one {
+                    for n in ["911", "112,1"] {
+                        let dial = format!("{a}{b}{c}{n}");
+                        assert!(is_emergency(&dial, &[]), "{dial}");
+                    }
+                    let dial = format!("{a}{b}{c}2025550100");
+                    assert!(!is_emergency(&dial, &[]), "{dial}");
+                }
+            }
+        }
+        // A number on the modem's list is found before a prefix is taken off.
+        assert!(is_emergency("*67300", &sim));
+        // Call forwarding when busy, not a hidden call.
+        for code in ["*67*112#", "**67*112#", "*#67#", "##67#", "*67#"] {
+            assert!(!is_emergency(code, &sim), "{code}");
+        }
+        // 67 and 82 mean this only behind a *.
+        assert!(!is_emergency("67911", &sim));
+        assert!(!is_emergency("#82911", &sim));
     }
 
     #[test]

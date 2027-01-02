@@ -359,8 +359,9 @@ async fn imsd_going_away_ends_only_its_calls() {
 #[tokio::test]
 async fn emergency_numbers_reach_neither_backend() {
     let r = rig(true).await;
-    for n in ["112", "911"] {
-        assert!(r.phone.dial(n).await.is_err());
+    for n in ["112", "911", "*67911", "##31#112"] {
+        let e = r.phone.dial(n).await.unwrap_err();
+        assert!(e.to_string().contains("EmergencyUnsupported"), "{n}: {e}");
     }
     assert!(r.ims.dialed().is_empty());
     assert!(r.modem.calls().is_empty());
