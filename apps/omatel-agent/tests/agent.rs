@@ -13,6 +13,7 @@ use omatel_agent::{Config, Launcher, LockProbe};
 use omatel_api::{Messages1Proxy, Phone1Proxy};
 use omatel_contacts::{AddressBook, Contact, Phone, PhoneKind};
 use omatel_mock::bus::PrivateBus;
+use omatel_mock::callaudio::{Answer, MockCallAudio};
 use omatel_mock::mm::MockModem;
 use omatel_mock::notifications::MockNotifications;
 use omatel_store::{BlockList, CallLog, CallOutcome, MessageState, MessageStore};
@@ -207,12 +208,17 @@ async fn incoming_call_answered_logged_and_deleted() {
     r.phone.send_dtmf(path.as_str(), "42").await.unwrap();
     assert_eq!(r.modem.dtmf(), vec!["42"]);
     assert!(r.phone.send_dtmf(path.as_str(), "4a").await.is_err());
+    assert!(!r.phone.audio_routing().await.unwrap());
+    let audio = MockCallAudio::start(r._session.connect().await.unwrap())
+        .await
+        .unwrap();
+    assert!(r.phone.audio_routing().await.unwrap());
     r.phone.set_mute(true).await.unwrap();
     assert!(r.phone.muted().await.unwrap());
+    assert_eq!(audio.mutes(), vec![true]);
     r.phone.set_route("speaker").await.unwrap();
     assert_eq!(r.phone.route().await.unwrap(), "speaker");
     assert!(r.phone.set_route("ceiling").await.is_err());
-    assert!(!r.phone.audio_routing().await.unwrap());
 
     r.phone.hangup(path.as_str()).await.unwrap();
     let ended = next(&mut states).await.args().unwrap().call;
@@ -771,4 +777,166 @@ async fn a_call_rings_until_it_is_ended() {
     assert!(f.ended.lock().unwrap().is_empty());
     r.phone.decline(path.as_str()).await.unwrap();
     eventually(|| async { *f.ended.lock().unwrap() == vec![7] }).await;
+}
+
+/// A feedbackd that answers only when told to, as one that is still starting.
+struct SlowFeedback {
+    asked: Arc<tokio::sync::Notify>,
+    answer: Arc<tokio::sync::Notify>,
+    ended: Arc<Mutex<Vec<u32>>>,
+}
+
+#[zbus::interface(name = "org.sigxcpu.Feedback")]
+impl SlowFeedback {
+    async fn trigger_feedback(
+        &self,
+        _app_id: String,
+        _event: String,
+        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _timeout: i32,
+    ) -> u32 {
+        self.asked.notify_one();
+        self.answer.notified().await;
+        7
+    }
+
+    fn end_feedback(&self, id: u32) {
+        self.ended.lock().unwrap().push(id);
+    }
+}
+
+/// Silenced by hand: the ringtone stops, the call goes on ringing, and the
+/// next call rings again. `early`: asked before feedbackd has answered.
+async fn silence_by_hand(early: bool) {
+    let r = rig().await;
+    let (asked, answer) = (Arc::default(), Arc::default());
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let feedbackd = r._session.connect().await.unwrap();
+    feedbackd
+        .object_server()
+        .at(
+            "/org/sigxcpu/Feedback",
+            SlowFeedback {
+                asked: Arc::clone(&asked),
+                answer: Arc::clone(&answer),
+                ended: ended.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    feedbackd
+        .request_name("org.sigxcpu.Feedback")
+        .await
+        .unwrap();
+
+    assert!(!r.phone.silence_ring().await.unwrap());
+    let path = r.modem.ring(FRIEND).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        .await
+        .unwrap();
+    if early {
+        assert!(r.phone.silence_ring().await.unwrap());
+        answer.notify_one();
+    } else {
+        answer.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(ended.lock().unwrap().is_empty());
+        assert!(r.phone.silence_ring().await.unwrap());
+    }
+    eventually(|| async { *ended.lock().unwrap() == vec![7] }).await;
+    assert!(!r.phone.silence_ring().await.unwrap());
+    let calls = r.phone.list_calls().await.unwrap();
+    assert!(calls.len() == 1 && calls[0].is_ringing_in());
+    r.phone.decline(path.as_str()).await.unwrap();
+    eventually(|| async { r.log().recent(10).unwrap().len() == 1 }).await;
+    assert_eq!(*ended.lock().unwrap(), vec![7]);
+    r.modem.ring(FRIEND).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn silence_ring_stops_the_ringtone_only() {
+    silence_by_hand(false).await;
+}
+
+#[tokio::test]
+async fn silence_ring_before_the_ringtone_has_started() {
+    silence_by_hand(true).await;
+}
+
+/// `Muted` as the next PropertiesChanged of the agent announces it.
+async fn announced_muted(changes: &mut zbus::fdo::PropertiesChangedStream) -> bool {
+    loop {
+        let signal = tokio::time::timeout(Duration::from_secs(5), changes.next())
+            .await
+            .expect("Muted is announced after every request")
+            .unwrap();
+        let args = signal.args().unwrap();
+        if let Some(m) = args.changed_properties().get("Muted") {
+            return bool::try_from(m).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn muted_only_if_the_microphone_is() {
+    let r = rig().await;
+    let props = zbus::fdo::PropertiesProxy::builder(r.phone.inner().connection())
+        .destination(omatel_api::PHONE_NAME)
+        .unwrap()
+        .path(omatel_api::PHONE_PATH)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let mut changes = props.receive_properties_changed().await.unwrap();
+
+    // Without callaudiod nothing can mute the microphone. The app has moved
+    // its button already, so the old value is announced once more.
+    assert!(r.phone.set_mute(true).await.is_err());
+    assert!(!r.phone.muted().await.unwrap());
+    assert!(!announced_muted(&mut changes).await);
+    // Nor can anybody say that it is open now.
+    assert!(r.phone.set_mute(false).await.is_err());
+    assert!(!announced_muted(&mut changes).await);
+
+    let audio = MockCallAudio::start(r._session.connect().await.unwrap())
+        .await
+        .unwrap();
+    // Refused: still open.
+    audio.set_answer(Answer::No);
+    assert!(r.phone.set_mute(true).await.is_err());
+    assert!(!r.phone.muted().await.unwrap());
+    assert!(!announced_muted(&mut changes).await);
+    // Done.
+    audio.set_answer(Answer::Yes);
+    r.phone.set_mute(true).await.unwrap();
+    assert!(r.phone.muted().await.unwrap());
+    assert!(announced_muted(&mut changes).await);
+    // Refused to open: still muted.
+    audio.set_answer(Answer::No);
+    assert!(r.phone.set_mute(false).await.is_err());
+    assert!(r.phone.muted().await.unwrap());
+    assert!(announced_muted(&mut changes).await);
+    // No answer: nobody knows, so it counts as open.
+    audio.set_answer(Answer::Error);
+    assert!(r.phone.set_mute(true).await.is_err());
+    assert!(!r.phone.muted().await.unwrap());
+    assert!(!announced_muted(&mut changes).await);
+    // Not even when it should be opened: that may have failed, too.
+    assert!(r.phone.set_mute(false).await.is_err());
+    assert!(!r.phone.muted().await.unwrap());
+    assert!(!announced_muted(&mut changes).await);
+    assert_eq!(audio.mutes(), vec![true, true, false, true, false]);
+
+    // callaudiod ended while the microphone was muted.
+    audio.set_answer(Answer::Yes);
+    r.phone.set_mute(true).await.unwrap();
+    assert!(announced_muted(&mut changes).await);
+    audio.stop().await.unwrap();
+    assert!(r.phone.set_mute(true).await.is_err());
+    assert!(!r.phone.muted().await.unwrap());
+    assert!(!announced_muted(&mut changes).await);
 }

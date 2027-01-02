@@ -127,10 +127,35 @@ impl Phone {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), PhoneError> {
         let applied = audio::set_mute(&self.agent.session, mute).await;
-        tracing::info!(mute, applied, "microphone mute");
-        *self.agent.muted.lock().unwrap() = mute;
+        tracing::info!(mute, ?applied, "microphone mute");
+        // This is what callaudiod last said, not a look at the microphone.
+        // Without an answer the microphone counts as open.
+        let muted = {
+            let mut m = self.agent.muted.lock().unwrap();
+            *m = match applied {
+                Some(true) => mute,
+                Some(false) => *m,
+                None => false,
+            };
+            *m
+        };
+        // Also when nothing changed: the app has moved its button already
+        // and puts it back with this.
         self.muted_changed(&emitter).await?;
-        Ok(())
+        // A refusal is no error if the microphone is as asked anyway.
+        if applied.is_none() {
+            Err(PhoneError::Failed(
+                "No answer whether the microphone is muted".into(),
+            ))
+        } else if muted == mute {
+            Ok(())
+        } else if mute {
+            Err(PhoneError::Failed("The microphone wasn't muted".into()))
+        } else {
+            Err(PhoneError::Failed(
+                "callaudiod refused to unmute, the last known state is muted".into(),
+            ))
+        }
     }
 
     async fn set_route(
@@ -158,6 +183,14 @@ impl Phone {
 
     fn list_calls(&self) -> Vec<CallInfo> {
         calls::list(&self.agent)
+    }
+
+    async fn silence_ring(&self) -> Result<bool, PhoneError> {
+        let a = self.agent.clone();
+        Ok(self
+            .agent
+            .on_runtime(async move { calls::silence_ring(&a).await })
+            .await)
     }
 
     async fn mark_missed_seen(

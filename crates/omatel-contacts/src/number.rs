@@ -90,14 +90,38 @@ fn country_id(region: &str) -> Option<country::Id> {
     region.parse().ok()
 }
 
-/// Keep what a dial string may hold: digits, a leading +, * and #, and
-/// the post-dial pause (`,`) and wait (`;`) characters.
+/// The prefixes that show or hide the caller's own number for one call
+/// (3GPP TS 22.030): not part of the number that is called.
+const CALLER_ID_PREFIXES: [&str; 2] = ["*31#", "#31#"];
+
+/// The number without a leading `*31#` or `#31#`, when one follows.
+fn without_caller_id_prefix(raw: &str) -> &str {
+    let t = raw.trim();
+    CALLER_ID_PREFIXES
+        .iter()
+        .find_map(|p| t.strip_prefix(p))
+        .map(str::trim_start)
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '(')))
+        .unwrap_or(raw)
+}
+
+/// Whether this is a service code (`*100#`, `*67...`), not a phone number
+/// or a sender's name.
+fn is_service_code(raw: &str) -> bool {
+    raw.trim_start().starts_with(['*', '#']) && !raw.chars().any(char::is_alphabetic)
+}
+
+/// Keep what a dial string may hold: digits, a + at the start or after a
+/// service code's * or #, * and #, and the post-dial pause (`,`) and wait
+/// (`;`) characters.
 pub fn sanitize_dial_string(raw: &str) -> String {
     let mut out = String::new();
     for c in raw.chars() {
         match c {
             '0'..='9' | '*' | '#' | ',' | ';' => out.push(c),
-            '+' if out.is_empty() => out.push(c),
+            '+' if out.is_empty() || (is_service_code(&out) && out.ends_with(['*', '#'])) => {
+                out.push(c)
+            }
             'p' | 'P' => out.push(','),
             'w' | 'W' => out.push(';'),
             _ => {}
@@ -121,7 +145,12 @@ const MAX_SHORT_CODE: usize = 6;
 /// as a phone number (a short code, an alphanumeric sender). Up to six
 /// digits without a country code are a short code unless they are a valid
 /// number in the region: some countries have national numbers that short.
+/// A caller ID prefix is left out; any other service code is no number.
 pub fn to_e164(raw: &str, region: &str) -> Option<String> {
+    let raw = without_caller_id_prefix(raw);
+    if is_service_code(raw) {
+        return None;
+    }
     let digits = raw.chars().filter(|c| c.is_ascii_digit()).count();
     if !(5..=17).contains(&digits) || raw.chars().any(|c| c.is_alphabetic()) {
         return None;
@@ -137,8 +166,10 @@ pub fn to_e164(raw: &str, region: &str) -> Option<String> {
 
 /// The key a conversation or call-log entry is stored under: E.164 when
 /// the number parses, otherwise the sender as given (short codes and
-/// alphanumeric senders), trimmed.
+/// alphanumeric senders), trimmed. Without a caller ID prefix, so that a
+/// call with a hidden number is listed with the others.
 pub fn normalize(raw: &str, region: &str) -> String {
+    let raw = without_caller_id_prefix(raw);
     to_e164(raw, region).unwrap_or_else(|| {
         let t = raw.trim();
         if t.chars().any(|c| c.is_alphabetic()) {
@@ -152,8 +183,12 @@ pub fn normalize(raw: &str, region: &str) -> String {
 }
 
 /// A number for people to read: national format for the home region,
-/// international otherwise; as given when it doesn't parse.
+/// international otherwise; as given when it doesn't parse or starts with
+/// a service code, so that a caller ID prefix stays in sight.
 pub fn display(raw: &str, region: &str) -> String {
+    if is_service_code(raw) {
+        return raw.trim().to_string();
+    }
     let Some(e164) = to_e164(raw, region) else {
         return raw.trim().to_string();
     };
@@ -181,6 +216,10 @@ pub fn same_number(a: &str, b: &str, region: &str) -> bool {
     if let (Some(x), Some(y)) = (to_e164(a, region), to_e164(b, region)) {
         return x == y;
     }
+    let (a, b) = (without_caller_id_prefix(a), without_caller_id_prefix(b));
+    if is_service_code(a) || is_service_code(b) {
+        return sanitize_dial_string(a) == sanitize_dial_string(b);
+    }
     let da: Vec<char> = a.chars().filter(char::is_ascii_digit).collect();
     let db: Vec<char> = b.chars().filter(char::is_ascii_digit).collect();
     if da.is_empty() || db.is_empty() {
@@ -195,6 +234,7 @@ pub fn same_number(a: &str, b: &str, region: &str) -> bool {
 
 /// The loose lookup key: the last seven digits.
 pub fn tail_key(raw: &str) -> String {
+    let raw = without_caller_id_prefix(raw);
     let d: Vec<char> = raw.chars().filter(char::is_ascii_digit).collect();
     d[d.len().saturating_sub(MIN_MATCH)..].iter().collect()
 }
@@ -206,7 +246,7 @@ pub const FIXED_EMERGENCY: &[&str] = &["112", "911", "000", "08", "110", "118", 
 /// Whether a dial string is an emergency number, against the fixed list
 /// and the modem's (SIM and network) list.
 pub fn is_emergency(dial: &str, modem_list: &[String]) -> bool {
-    let (number, _) = dial_part(dial);
+    let (number, _) = dial_part(without_caller_id_prefix(dial));
     let digits: String = number
         .chars()
         .filter(|c| c.is_ascii_digit() || *c == '+')
@@ -441,6 +481,68 @@ mod tests {
         );
         assert_eq!(sanitize_dial_string("1+2"), "12");
         assert_eq!(dial_part("+12025550100,123"), ("+12025550100", ",123"));
+    }
+
+    #[test]
+    fn a_caller_id_prefix_is_not_part_of_the_number() {
+        for p in ["*31#", "#31#", " #31# "] {
+            for region in ["US", "GR", "EG", "DE"] {
+                let n = format!("{p}+1 202 555 0100");
+                assert_eq!(normalize(&n, region), "+12025550100", "{region}");
+                assert!(same_number(&n, "+12025550100", region), "{region}");
+                assert!(!same_number(&n, "+12025550101", region), "{region}");
+                assert_eq!(display(&n, region), n.trim(), "{region}");
+            }
+            assert_eq!(
+                normalize(&format!("{p}(202) 555-0100"), "US"),
+                "+12025550100"
+            );
+            for region in ["US", "GR", "EG"] {
+                assert_eq!(normalize(&format!("{p}40404"), region), "40404", "{region}");
+            }
+        }
+        assert_eq!(tail_key("*31#40404"), tail_key("40404"));
+        // The modem gets it all, with the +.
+        assert_eq!(
+            sanitize_dial_string("#31# +1 202-555-0100,12#"),
+            "#31#+12025550100,12#"
+        );
+        assert!(is_emergency("#31#112", &[]));
+        assert!(is_emergency("*31#911,1", &[]));
+        assert!(is_emergency("#31#117", &["117".into()]));
+        assert!(!is_emergency("#31#+12025550100", &[]));
+    }
+
+    #[test]
+    fn a_service_code_is_kept_as_given() {
+        for region in ["US", "GR", "EG"] {
+            for code in [
+                "*100#",
+                "*#06#",
+                "*123*4567#",
+                "*31#",
+                "#31#",
+                "*31#*100#",
+                "*672025550100",
+            ] {
+                assert_eq!(to_e164(code, region), None, "{region}");
+                assert_eq!(normalize(code, region), code, "{region}");
+                assert_eq!(display(code, region), code, "{region}");
+                assert!(same_number(code, code, region), "{region}");
+            }
+        }
+        assert!(!same_number("*672025550100", "+12025550100", "US"));
+        assert!(!same_number("*100#", "#100#", "US"));
+        // A sender's name is not a code.
+        assert!(!same_number("*ACME", "*Bank", "US"));
+        assert!(same_number("*ACME", "*acme", "US"));
+        assert_eq!(normalize("#Promo", "US"), "#Promo");
+        assert_eq!(
+            sanitize_dial_string("**21*+12025550100#"),
+            "**21*+12025550100#"
+        );
+        // A # further on, as in an extension, is as before.
+        assert_eq!(normalize("202-555-0100 #12", "US"), "+12025550100");
     }
 
     #[test]

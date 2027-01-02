@@ -18,7 +18,7 @@ for d in "$phone_dir" "$messages_dir"; do
   [[ -f $d/Cargo.toml ]] || { echo "no app checkout at $d (set OMAPHONE / OMAMESSAGES)" >&2; exit 1; }
 done
 cargo build --release -p omatel-agent -p omatel-mock \
-  --bin omatel-agent --bin omatel-demo-data --bin omatel-mock-mm
+  --bin omatel-agent --bin omatel-demo-data --bin omatel-mock-mm --bin omatel-mock-callaudio
 (cd "$phone_dir" && cargo build --release --locked)
 (cd "$messages_dir" && cargo build --release --locked)
 out=target/ui-shots/live
@@ -28,7 +28,7 @@ passwd=$(mktemp); trap 'rm -f "$passwd"' EXIT
 printf 'root:x:0:0::/root:/bin/bash\nuser:x:%s:%s::/tmp/home:/bin/bash\n' "$(id -u)" "$(id -g)" >"$passwd"
 chmod 644 "$passwd"
 mounts=()
-for b in omatel-agent omatel-demo-data omatel-mock-mm; do
+for b in omatel-agent omatel-demo-data omatel-mock-mm omatel-mock-callaudio; do
   mounts+=(-v "$PWD/target/release/$b:/usr/local/bin/$b:ro")
 done
 mounts+=(-v "$phone_dir/target/release/omaphone:/usr/local/bin/omaphone:ro")
@@ -48,6 +48,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e W="${size%x*}" -e H="${size#*x}" \
   messages() { dbus-send --session --print-reply=literal --dest=org.omamobile.Messages1 /org/omamobile/Messages1 "$@"; }
   rss() { awk "/VmRSS/ {print \$2/1024 \" MB\"}" /proc/$1/status; }
   omatel-mock-mm 2>/dev/null &
+  omatel-mock-callaudio 2>/dev/null &
   sleep 0.5
   ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
   start=$(date +%s%N)

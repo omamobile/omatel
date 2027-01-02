@@ -125,6 +125,8 @@ pub(crate) struct Tracked {
     /// Post-dial digits ("," part of the dial string), sent once active.
     pub post_dial: String,
     pub feedback: Option<u32>,
+    /// The user asked for quiet while it rang: it goes on, without sound.
+    pub hushed: bool,
     pub notification: Option<u32>,
     pub logged: bool,
 }

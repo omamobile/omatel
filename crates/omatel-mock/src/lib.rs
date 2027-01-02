@@ -3,12 +3,14 @@
 //!
 //! - [`demo`]: fictional contacts, calls and messages for screenshots;
 //! - [`bus`]: a private dbus-daemon for tests (never the machine's buses);
+//! - [`callaudio`]: a stand-in for callaudiod that can refuse;
 //! - [`mm`]: a scripted ModemManager (calls, SMS, delivery reports);
 //! - [`mmsd`]: a scripted mmsd-tng (MMS in and out, group MMS);
 //! - [`notifications`]: an org.freedesktop.Notifications server that
 //!   records what it is sent and can answer with actions and replies.
 
 pub mod bus;
+pub mod callaudio;
 pub mod demo;
 pub mod ims;
 pub mod mm;
