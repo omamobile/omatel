@@ -94,15 +94,18 @@ fn country_id(region: &str) -> Option<country::Id> {
 /// (3GPP TS 22.030): not part of the number that is called.
 const CALLER_ID_PREFIXES: [&str; 2] = ["*31#", "#31#"];
 
-/// The number without a leading `*31#` or `#31#`, when one follows.
+/// The number without the `*31#` and `#31#` in front of it, however many
+/// there are; as given when no number follows them.
 fn without_caller_id_prefix(raw: &str) -> &str {
-    let t = raw.trim();
-    CALLER_ID_PREFIXES
-        .iter()
-        .find_map(|p| t.strip_prefix(p))
-        .map(str::trim_start)
-        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '(')))
-        .unwrap_or(raw)
+    let mut rest = raw.trim();
+    while let Some(r) = CALLER_ID_PREFIXES.iter().find_map(|p| rest.strip_prefix(p)) {
+        rest = r.trim_start();
+    }
+    if rest.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '(')) {
+        rest
+    } else {
+        raw
+    }
 }
 
 /// Whether this is a service code (`*100#`, `*67...`), not a phone number
@@ -244,17 +247,27 @@ pub fn tail_key(raw: &str) -> String {
 pub const FIXED_EMERGENCY: &[&str] = &["112", "911", "000", "08", "110", "118", "119", "999"];
 
 /// Whether a dial string is an emergency number, against the fixed list
-/// and the modem's (SIM and network) list.
+/// and the modem's (SIM and network) list, also with caller ID prefixes
+/// or a + in front.
 pub fn is_emergency(dial: &str, modem_list: &[String]) -> bool {
-    let (number, _) = dial_part(without_caller_id_prefix(dial));
-    let digits: String = number
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '+')
-        .collect();
+    // In any order, so that a stray + can't hide the number behind it.
+    let mut rest = dial.trim_start();
+    while let Some(r) = CALLER_ID_PREFIXES
+        .iter()
+        .chain(&["+"])
+        .find_map(|p| rest.strip_prefix(p))
+    {
+        rest = r.trim_start();
+    }
+    let (number, _) = dial_part(rest);
+    let digits: String = number.chars().filter(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return false;
     }
-    FIXED_EMERGENCY.contains(&digits.as_str()) || modem_list.iter().any(|e| e.trim() == digits)
+    FIXED_EMERGENCY.contains(&digits.as_str())
+        || modem_list
+            .iter()
+            .any(|e| e.trim().trim_start_matches('+') == digits)
 }
 
 /// The letters on each dialpad key (ITU E.161).
@@ -511,6 +524,45 @@ mod tests {
         assert!(is_emergency("*31#911,1", &[]));
         assert!(is_emergency("#31#117", &["117".into()]));
         assert!(!is_emergency("#31#+12025550100", &[]));
+    }
+
+    #[test]
+    fn an_emergency_number_is_found_behind_prefixes_and_a_plus() {
+        let sim = ["117".to_string(), "+118118".to_string()];
+        for p in [
+            "",
+            "+",
+            "#31#",
+            "#31#+",
+            "#31##31#",
+            "*31##31#+",
+            "#31# *31# #31# ",
+            "+#31#",
+            "*31#+#31#+",
+        ] {
+            for n in ["112", "911", "08", "112,1", "117", "118118"] {
+                assert!(is_emergency(&format!("{p}{n}"), &sim), "{p}{n}");
+            }
+            for n in ["12025550100", "1120", "9", "116", "100#"] {
+                assert!(!is_emergency(&format!("{p}{n}"), &sim), "{p}{n}");
+            }
+        }
+        assert!(!is_emergency("#31##31#", &sim));
+        assert!(!is_emergency("+", &sim));
+    }
+
+    #[test]
+    fn every_caller_id_prefix_is_left_out_of_the_number() {
+        for p in ["#31##31#", "*31##31#", "#31# #31# *31#"] {
+            let n = format!("{p}+12025550100");
+            assert_eq!(normalize(&n, "US"), "+12025550100");
+            assert!(same_number(&n, "+12025550100", "US"));
+            assert_eq!(display(&n, "US"), n);
+        }
+        // No number behind them: kept as given.
+        for code in ["#31##31#", "#31##31#*100#"] {
+            assert_eq!(normalize(code, "US"), code);
+        }
     }
 
     #[test]

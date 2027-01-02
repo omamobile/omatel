@@ -125,6 +125,8 @@ async fn rig_in(dir: tempfile::TempDir, installed: bool) -> Rig {
         dnd_path: dir.path().join("omarchy/notifications.json"),
         mms_units: vec![dir.path().join("systemd/user/mmsd-tng.service")],
         mms_timeout: Duration::from_secs(2),
+        ims: false,
+        call_profile: None,
     };
     if installed {
         std::fs::create_dir_all(dir.path().join("systemd/user")).unwrap();

@@ -10,8 +10,18 @@
 //!   UCM verb, callaudiod). Until it runs, the route is recorded and
 //!   reported, but changes nothing (`AudioRouting` is false), and the
 //!   microphone can't be muted.
+//! - Without callaudiod, a **card profile** named by the device
+//!   (`OMATEL_CALL_PROFILE`, e.g. dodge's `HiFi (Earpiece, Mic)`) is
+//!   switched to through PipeWire's PulseAudio API (`pactl`) when a call
+//!   is answered or dialed (before imsd starts its media), and the
+//!   profile it replaced is put back after the last call. The replaced
+//!   profile is kept in `$XDG_RUNTIME_DIR` so a restarted agent still
+//!   restores it. Volumes are never touched.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zbus::zvariant::Value;
@@ -93,16 +103,180 @@ pub async fn routing_available(session: &Connection) -> bool {
     has_owner(session, "org.mobian_project.CallAudio").await
 }
 
-/// Call mode on (1) or back to the default profile (0).
-pub async fn call_mode(session: &Connection, on: bool) {
-    if !routing_available(session).await {
+/// Call mode on (1) or back to the default profile (0): through
+/// callaudiod when it runs, else through the device's call profile.
+pub(crate) async fn call_mode(agent: &crate::Agent, on: bool) {
+    if routing_available(&agent.session).await {
+        if let Ok(p) = CallAudioProxy::new(&agent.session).await {
+            if let Err(e) = p.select_mode(u32::from(on)).await {
+                tracing::warn!(error = %e, "callaudiod: mode");
+            }
+        }
         return;
     }
-    if let Ok(p) = CallAudioProxy::new(session).await {
-        if let Err(e) = p.select_mode(u32::from(on)).await {
-            tracing::warn!(error = %e, "callaudiod: mode");
-        }
+    call_profile_mode(agent, on).await;
+}
+
+/// Switch only the `OMATEL_CALL_PROFILE` fallback (when callaudiod is not
+/// running), leaving callaudiod's switch-on-active timing unchanged.
+pub(crate) async fn call_profile_mode(agent: &crate::Agent, on: bool) {
+    let Some(cp) = agent.cfg.call_profile.clone() else {
+        return;
+    };
+    if routing_available(&agent.session).await {
+        return;
     }
+    let done = tokio::task::spawn_blocking(move || if on { cp.enter() } else { cp.leave() }).await;
+    match done {
+        Ok(Ok(Some(what))) => tracing::info!(on, "call audio: {what}"),
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => tracing::warn!(on, error = %e, "call audio: profile not switched"),
+        Err(e) => tracing::warn!(error = %e, "call audio: task failed"),
+    }
+}
+
+/// After a restart: if a call profile was left behind and no call shows
+/// up within `settle`, put the replaced profile back.
+pub(crate) fn restore_after_start(agent: Arc<crate::Agent>) {
+    let Some(cp) = agent.cfg.call_profile.clone() else {
+        return;
+    };
+    if !cp.state.exists() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(cp.settle).await;
+        if agent.calls.lock().unwrap().is_empty() {
+            call_profile_mode(&agent, false).await;
+        }
+    });
+}
+
+/// The card profile a call uses when callaudiod doesn't run.
+#[derive(Debug, Clone)]
+pub struct CallProfile {
+    /// The profile's name as `pactl list cards` shows it.
+    pub profile: String,
+    /// The `pactl` to run (PipeWire's PulseAudio API).
+    pub pactl: PathBuf,
+    /// Where the replaced profile is kept while a call lasts.
+    pub state: PathBuf,
+    /// How long a restarted agent waits for calls before it restores.
+    pub settle: Duration,
+    /// One `enter`/`leave` at a time for this agent.
+    pub switching: Arc<Mutex<()>>,
+}
+
+impl CallProfile {
+    /// `OMATEL_CALL_PROFILE` names the profile (unset or empty: off);
+    /// `OMATEL_PACTL` overrides `pactl`.
+    pub fn from_environment() -> Option<CallProfile> {
+        let profile = std::env::var("OMATEL_CALL_PROFILE").ok()?;
+        if profile.trim().is_empty() {
+            return None;
+        }
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+        Some(CallProfile {
+            profile,
+            pactl: std::env::var_os("OMATEL_PACTL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "pactl".into()),
+            state: runtime.join("omatel/call-profile"),
+            settle: Duration::from_secs(5),
+            switching: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Switch the card that has the call profile to it, keeping the
+    /// profile it replaces (only the first time: a second call, or a
+    /// restart in a call, keeps the original).
+    pub fn enter(&self) -> anyhow::Result<Option<String>> {
+        let _one = self.switching.lock().unwrap_or_else(|e| e.into_inner());
+        let cards = self.cards()?;
+        let Some(card) = cards.iter().find(|c| {
+            c["profiles"]
+                .get(&self.profile)
+                .is_some_and(|p| p["available"] != serde_json::Value::Bool(false))
+        }) else {
+            anyhow::bail!("no card offers the profile {:?}", self.profile);
+        };
+        let name = card["name"].as_str().unwrap_or_default();
+        let active = card["active_profile"].as_str().unwrap_or_default();
+        if active == self.profile {
+            return Ok(None);
+        }
+        if read_state(&self.state).is_some() {
+            return Ok(None);
+        }
+        write_state(&self.state, name, active)?;
+        self.set(name, &self.profile)?;
+        Ok(Some(format!("{name}: {active} -> {}", self.profile)))
+    }
+
+    /// Put the replaced profile back, if the card is still on the call
+    /// profile (a profile chosen during the call, e.g. headphones, stays).
+    pub fn leave(&self) -> anyhow::Result<Option<String>> {
+        let _one = self.switching.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((name, previous)) = read_state(&self.state) else {
+            return Ok(None);
+        };
+        let cards = self.cards()?;
+        let active = cards
+            .iter()
+            .find(|c| c["name"] == name.as_str())
+            .and_then(|c| c["active_profile"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let what = if active == self.profile {
+            self.set(&name, &previous)?;
+            Some(format!("{name}: {active} -> {previous}"))
+        } else {
+            Some(format!(
+                "{name}: left on {active:?}, changed during the call"
+            ))
+        };
+        let _ = std::fs::remove_file(&self.state);
+        Ok(what)
+    }
+
+    fn cards(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        let out = Command::new(&self.pactl)
+            .args(["-f", "json", "list", "cards"])
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!("pactl list cards: {}", out.status);
+        }
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    fn set(&self, card: &str, profile: &str) -> anyhow::Result<()> {
+        let st = Command::new(&self.pactl)
+            .args(["set-card-profile", card, profile])
+            .status()?;
+        if !st.success() {
+            anyhow::bail!("pactl set-card-profile {card} {profile:?}: {st}");
+        }
+        Ok(())
+    }
+}
+
+/// The kept profile: the card's name, then the profile, one per line.
+fn read_state(path: &Path) -> Option<(String, String)> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let mut lines = s.lines();
+    let card = lines.next()?.to_string();
+    let profile = lines.next()?.to_string();
+    (!card.is_empty() && !profile.is_empty()).then_some((card, profile))
+}
+
+fn write_state(path: &Path, card: &str, profile: &str) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{card}\n{profile}\n"))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// How long callaudiod may take to mute the microphone before that is no

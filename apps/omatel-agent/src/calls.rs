@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Calls: follow each Call object from CallAdded to its end, ring and
-//! notify for incoming ones, hang up on blocked numbers, place outgoing
-//! calls (never emergency ones, yet), and write the call log.
+//! Calls: follow each Call object (ModemManager or imsd) from arrival to
+//! its end, ring and notify for incoming ones, hang up on blocked numbers,
+//! place outgoing calls (never emergency ones, yet), switch call audio, and
+//! write the call log.
 
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use omatel_store::{CallDirection, CallOutcome, CallRecord};
 use zbus::zvariant::OwnedObjectPath;
 
 use crate::util::now_ms;
-use crate::{audio, iface, Agent, Target, Tracked};
+use crate::{audio, iface, ims, Agent, Backend, Target, Tracked};
 
 /// The name Omamobile's shell call card owns while it runs
 /// (omamobile-shell's omamobile-call-watch).
@@ -28,7 +29,7 @@ async fn proxy(agent: &Agent, path: &str) -> zbus::Result<mm::CallProxy<'static>
         .await
 }
 
-/// Start following a call (idempotent).
+/// Start following a ModemManager call (idempotent).
 pub async fn track(agent: Arc<Agent>, path: OwnedObjectPath) {
     let key = path.to_string();
     if agent.calls.lock().unwrap().contains_key(&key) {
@@ -84,7 +85,7 @@ pub async fn track(agent: Arc<Agent>, path: OwnedObjectPath) {
             key.clone(),
             Tracked {
                 info,
-                path: path.clone(),
+                backend: Backend::Modem(path.clone()),
                 declined: false,
                 blocked: false,
                 silenced: false,
@@ -100,6 +101,9 @@ pub async fn track(agent: Arc<Agent>, path: OwnedObjectPath) {
     if incoming && matches!(state, mm::CallState::RingingIn | mm::CallState::Waiting) {
         ringing(&agent, &key).await;
     } else {
+        if state == mm::CallState::Active {
+            audio::call_profile_mode(&agent, true).await;
+        }
         emit_state(&agent, &key).await;
     }
     let watcher = agent.clone();
@@ -115,6 +119,71 @@ pub async fn track(agent: Arc<Agent>, path: OwnedObjectPath) {
     });
 }
 
+/// Start following an IMS call (idempotent): an incoming one rings like a
+/// modem call; its state changes arrive through [`ims::watch`]. Returns
+/// `true` when the call was newly inserted.
+pub(crate) async fn track_ims(agent: Arc<Agent>, call: mm::ims::ImsCall) -> bool {
+    let key = ims::key(&call.uni);
+    let state = mm::ims::call_state(&call.state);
+    if state == mm::CallState::Terminated {
+        return false;
+    }
+    let info = CallInfo {
+        id: key.clone(),
+        number: call.number.clone(),
+        name: agent.name_for(&call.number),
+        direction: if call.incoming {
+            "incoming"
+        } else {
+            "outgoing"
+        }
+        .into(),
+        state: state.name().into(),
+        started_ms: now_ms(),
+        answered_ms: if state == mm::CallState::Active {
+            now_ms()
+        } else {
+            0
+        },
+    };
+    {
+        // Lock order everywhere: calls before ims.
+        let mut calls = agent.calls.lock().unwrap();
+        if calls.contains_key(&key) {
+            return false;
+        }
+        // Never insert a call whose terminal signal already arrived.
+        if agent.ims.lock().unwrap().ended_entry(&call.uni).is_some() {
+            return false;
+        }
+        calls.insert(
+            key.clone(),
+            Tracked {
+                info,
+                backend: Backend::Ims(call.uni.clone()),
+                declined: false,
+                blocked: false,
+                silenced: false,
+                post_dial: String::new(),
+                feedback: None,
+                hushed: false,
+                notification: None,
+                logged: false,
+            },
+        );
+    }
+    tracing::info!(path = %key, incoming = call.incoming, state = state.name(), "IMS call");
+    if call.incoming && matches!(state, mm::CallState::RingingIn | mm::CallState::Waiting) {
+        ringing(&agent, &key).await;
+    } else {
+        if state == mm::CallState::Active {
+            audio::call_mode(&agent, true).await;
+        }
+        emit_state(&agent, &key).await;
+    }
+    true
+}
+
 async fn emit_state(agent: &Agent, key: &str) {
     let info = agent.calls.lock().unwrap().get(key).map(|t| t.info.clone());
     if let Some(info) = info {
@@ -122,8 +191,27 @@ async fn emit_state(agent: &Agent, key: &str) {
     }
 }
 
+async fn hangup_backend(agent: &Agent, backend: &Backend) -> zbus::Result<()> {
+    match backend {
+        Backend::Modem(path) => proxy(agent, path.as_str()).await?.hangup().await,
+        Backend::Ims(uni) => {
+            if let Some(p) = agent.ims_proxy() {
+                p.hang_up(uni).await
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 async fn ringing(agent: &Arc<Agent>, key: &str) {
-    let Some(info) = agent.calls.lock().unwrap().get(key).map(|t| t.info.clone()) else {
+    let Some((info, backend)) = agent
+        .calls
+        .lock()
+        .unwrap()
+        .get(key)
+        .map(|t| (t.info.clone(), t.backend.clone()))
+    else {
         return;
     };
     let region = agent.region();
@@ -141,13 +229,8 @@ async fn ringing(agent: &Arc<Agent>, key: &str) {
         if let Some(t) = agent.calls.lock().unwrap().get_mut(key) {
             t.blocked = true;
         }
-        match proxy(agent, key).await {
-            Ok(c) => {
-                if let Err(e) = c.hangup().await {
-                    tracing::warn!(error = %e, "hang-up of a blocked call failed");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "hang-up of a blocked call failed"),
+        if let Err(e) = hangup_backend(agent, &backend).await {
+            tracing::warn!(error = %e, "hang-up of a blocked call failed");
         }
         return;
     }
@@ -284,12 +367,12 @@ async fn stop_alerting(agent: &Agent, feedback: Option<u32>, note: Option<u32>) 
     }
 }
 
-async fn changed(agent: &Arc<Agent>, key: &str, state: mm::CallState, reason: u32) {
+pub(crate) async fn changed(agent: &Arc<Agent>, key: &str, state: mm::CallState, reason: u32) {
     if state == mm::CallState::Terminated {
         ended(agent, key, reason).await;
         return;
     }
-    let (feedback, note, post_dial, first_active) = {
+    let (feedback, note, post_dial, first_active, backend) = {
         let mut calls = agent.calls.lock().unwrap();
         let Some(t) = calls.get_mut(key) else { return };
         t.info.state = state.name().into();
@@ -299,7 +382,7 @@ async fn changed(agent: &Arc<Agent>, key: &str, state: mm::CallState, reason: u3
             first_active = true;
         }
         if t.info.is_ringing_in() {
-            (None, None, String::new(), false)
+            (None, None, String::new(), false, t.backend.clone())
         } else {
             (
                 t.feedback.take(),
@@ -310,29 +393,74 @@ async fn changed(agent: &Arc<Agent>, key: &str, state: mm::CallState, reason: u3
                     String::new()
                 },
                 first_active,
+                t.backend.clone(),
             )
         }
     };
     tracing::info!(path = key, state = state.name(), "call state");
     stop_alerting(agent, feedback, note).await;
     if first_active {
-        audio::call_mode(&agent.session, true).await;
+        audio::call_mode(agent, true).await;
     }
     emit_state(agent, key).await;
     if !post_dial.is_empty() {
-        if let Ok(c) = proxy(agent, key).await {
-            if let Err(e) = c.send_dtmf(&post_dial).await {
-                tracing::warn!(error = %e, "post-dial tones failed");
-            }
-        }
+        send_post_dial(agent, &backend, &post_dial).await;
     }
 }
 
-/// A call ended (or its modem went away): log it once and forget it.
-pub async fn ended(agent: &Arc<Agent>, key: &str, reason: u32) {
-    let Some(mut t) = agent.calls.lock().unwrap().remove(key) else {
-        return;
+async fn send_post_dial(agent: &Agent, backend: &Backend, tones: &str) {
+    let res = match backend {
+        Backend::Modem(path) => match proxy(agent, path.as_str()).await {
+            Ok(c) => c.send_dtmf(tones).await,
+            Err(e) => Err(e),
+        },
+        Backend::Ims(uni) => match agent.ims_proxy() {
+            Some(p) => p.send_dtmf(uni, tones).await,
+            None => Ok(()),
+        },
     };
+    if let Err(e) = res {
+        tracing::warn!(error = %e, "post-dial tones failed");
+    }
+}
+
+/// A call ended (or its modem/imsd went away): log it once and forget it.
+pub async fn ended(agent: &Arc<Agent>, key: &str, reason: u32) {
+    let removed = {
+        let mut calls = agent.calls.lock().unwrap();
+        let t = calls.remove(key);
+        if let Some(ref t) = t {
+            if let Backend::Ims(ref uni) = t.backend {
+                agent.ims.lock().unwrap().record_ended(uni, reason, true);
+            }
+        }
+        t
+    };
+    if let Some(t) = removed {
+        finish_call(agent, key, t, reason).await;
+    }
+}
+
+/// An IMS call's terminal signal arrived: remove it from `calls` and
+/// record it in `recent_ended` atomically under the (calls, ims) lock order.
+pub(crate) async fn ended_ims(agent: &Arc<Agent>, uni: &str, reason: u32) {
+    let key = ims::key(uni);
+    let removed = {
+        let mut calls = agent.calls.lock().unwrap();
+        let t = calls.remove(&key);
+        agent
+            .ims
+            .lock()
+            .unwrap()
+            .record_ended(uni, reason, t.is_some());
+        t
+    };
+    if let Some(t) = removed {
+        finish_call(agent, &key, t, reason).await;
+    }
+}
+
+async fn finish_call(agent: &Arc<Agent>, key: &str, mut t: Tracked, reason: u32) {
     if t.logged {
         return;
     }
@@ -389,11 +517,13 @@ pub async fn ended(agent: &Arc<Agent>, key: &str, reason: u32) {
         iface::missed_calls_changed(agent).await;
     }
     if agent.calls.lock().unwrap().is_empty() {
-        audio::call_mode(&agent.session, false).await;
+        audio::call_mode(agent, false).await;
         iface::reset_audio(agent).await;
     }
-    if let Some(v) = agent.modem_handle().and_then(|m| m.voice) {
-        let _ = v.delete_call(&t.path.as_ref()).await;
+    if let Backend::Modem(path) = t.backend {
+        if let Some(v) = agent.modem_handle().and_then(|m| m.voice) {
+            let _ = v.delete_call(&path.as_ref()).await;
+        }
     }
 }
 
@@ -441,6 +571,15 @@ pub enum DialError {
     Failed(String),
 }
 
+/// Convert a dialed string to E.164 for IMS using the phone's region,
+/// leaving short codes and `*`/`#` service codes untouched.
+fn ims_dial_number(main: &str, region: &str) -> String {
+    if main.contains(['*', '#']) {
+        return main.to_string();
+    }
+    number::to_e164(main, region).unwrap_or_else(|| main.to_string())
+}
+
 /// Place a call. Emergency numbers are refused: emergency calling isn't
 /// supported until the telephony plan's §3.3 tests pass.
 pub async fn dial(agent: &Arc<Agent>, raw: &str) -> Result<String, DialError> {
@@ -451,10 +590,150 @@ pub async fn dial(agent: &Arc<Agent>, raw: &str) -> Result<String, DialError> {
     }
     if number::is_emergency(main, &agent.emergency_numbers()) {
         tracing::warn!(
-            "an emergency number was dialled: refused (emergency calls aren't supported yet)"
+            "an emergency number was dialed: refused (emergency calls aren't supported yet)"
         );
         return Err(DialError::Emergency);
     }
+    let post: String = post
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, '*' | '#'))
+        .collect();
+    // Switch only the OMATEL_CALL_PROFILE fallback before the call exists:
+    // imsd starts its player and recorder the moment the call turns active,
+    // and a profile switched under them then ends them (the old card's nodes
+    // go away). callaudiod keeps its normal switch-on-active timing.
+    audio::call_profile_mode(agent, true).await;
+    let placed = place(agent, main, post).await;
+    if placed.is_err() && agent.calls.lock().unwrap().is_empty() {
+        // Nothing was placed: put back the fallback profile switched to above.
+        audio::call_profile_mode(agent, false).await;
+    }
+    placed
+}
+
+fn outgoing_ims_tracked(
+    key: &str,
+    uni: &str,
+    number: &str,
+    name: String,
+    post_dial: String,
+) -> Tracked {
+    Tracked {
+        info: CallInfo {
+            id: key.to_string(),
+            number: number.to_string(),
+            name,
+            direction: "outgoing".into(),
+            state: "dialing".into(),
+            started_ms: now_ms(),
+            answered_ms: 0,
+        },
+        backend: Backend::Ims(uni.to_string()),
+        declined: false,
+        blocked: false,
+        silenced: false,
+        post_dial,
+        feedback: None,
+        hushed: false,
+        notification: None,
+        logged: false,
+    }
+}
+
+async fn place(agent: &Arc<Agent>, main: &str, post: String) -> Result<String, DialError> {
+    // Domain selection: IMS while imsd holds a registration, the modem
+    // (circuit-switched, CSFB on LTE) otherwise, and the modem as well
+    // when imsd refuses the call outright.
+    if let Some(proxy) = agent.ims_for_calls() {
+        let ims_number = ims_dial_number(main, &agent.region());
+        match proxy.dial(&ims_number).await {
+            Ok(uni) => {
+                let key = ims::key(&uni);
+                let name = agent.name_for(&ims_number);
+                enum Action {
+                    EmitDialing,
+                    SendPostDial(String),
+                    FinishEarly(Tracked, u32),
+                    AlreadyDone,
+                }
+                // imsd allocates the uni and replies to Dial before the
+                // engine adds the call to GetCalls, so absence from GetCalls
+                // is normal. Reconcile atomically against ims::watch's
+                // terminal signals under the (calls, ims) lock order.
+                let action = {
+                    let mut calls = agent.calls.lock().unwrap();
+                    let mut ims_state = agent.ims.lock().unwrap();
+                    if let Some(t) = calls.get_mut(&key) {
+                        if !post.is_empty() && t.info.answered_ms > 0 {
+                            Action::SendPostDial(post)
+                        } else {
+                            t.post_dial = post;
+                            Action::AlreadyDone
+                        }
+                    } else if let Some((reason, logged)) = ims_state.ended_entry(&uni) {
+                        if logged {
+                            Action::AlreadyDone
+                        } else {
+                            ims_state.record_ended(&uni, reason, true);
+                            let t =
+                                outgoing_ims_tracked(&key, &uni, &ims_number, name, String::new());
+                            Action::FinishEarly(t, reason)
+                        }
+                    } else {
+                        let t = outgoing_ims_tracked(&key, &uni, &ims_number, name, post);
+                        calls.insert(key.clone(), t);
+                        Action::EmitDialing
+                    }
+                };
+                match action {
+                    Action::EmitDialing => {
+                        tracing::info!(path = %key, "outgoing call placed over IMS");
+                        emit_state(agent, &key).await;
+                    }
+                    Action::SendPostDial(tones) => {
+                        tracing::info!(path = %key, "outgoing call placed over IMS");
+                        send_post_dial(agent, &Backend::Ims(uni), &tones).await;
+                    }
+                    Action::FinishEarly(t, reason) => {
+                        tracing::info!(path = %key, "outgoing IMS call ended before Dial returned");
+                        finish_call(agent, &key, t, reason).await;
+                    }
+                    Action::AlreadyDone => {
+                        tracing::info!(path = %key, "outgoing call placed over IMS");
+                    }
+                }
+                return Ok(key);
+            }
+            Err(e) if ims_dial_uncertain(&e) => {
+                tracing::warn!(
+                    error = %e,
+                    "imsd dial reply timed out or dropped: not falling back to the modem"
+                );
+                return Err(DialError::Failed(e.to_string()));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "imsd refused the call: placing it through the modem");
+            }
+        }
+    }
+    dial_modem(agent, main, post).await
+}
+
+/// True when a failed `imsd` `Dial` may still have placed the call (e.g. a
+/// D-Bus reply timeout or dropped connection), so falling back to the modem
+/// would risk placing the call twice.
+fn ims_dial_uncertain(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, ..) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout"
+        ),
+        _ => true,
+    }
+}
+
+/// Place a call through ModemManager's Voice API.
+async fn dial_modem(agent: &Arc<Agent>, main: &str, post: String) -> Result<String, DialError> {
     let voice = agent
         .modem_handle()
         .and_then(|m| m.voice)
@@ -465,12 +744,21 @@ pub async fn dial(agent: &Arc<Agent>, raw: &str) -> Result<String, DialError> {
         .map_err(|e| DialError::Failed(e.to_string()))?;
     track(agent.clone(), path.clone()).await;
     let key = path.to_string();
-    let post: String = post
-        .chars()
-        .filter(|c| c.is_ascii_digit() || matches!(c, '*' | '#'))
-        .collect();
-    if let Some(t) = agent.calls.lock().unwrap().get_mut(&key) {
-        t.post_dial = post;
+    let send_now = {
+        let mut calls = agent.calls.lock().unwrap();
+        if let Some(t) = calls.get_mut(&key) {
+            if !post.is_empty() && t.info.answered_ms > 0 {
+                Some((t.backend.clone(), post))
+            } else {
+                t.post_dial = post;
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((backend, tones)) = send_now {
+        send_post_dial(agent, &backend, &tones).await;
     }
     let call = proxy(agent, &key)
         .await
@@ -484,52 +772,97 @@ pub async fn dial(agent: &Arc<Agent>, raw: &str) -> Result<String, DialError> {
     Ok(key)
 }
 
-fn known(agent: &Agent, id: &str) -> bool {
-    agent.calls.lock().unwrap().contains_key(id)
+fn backend_of(agent: &Agent, id: &str) -> Option<Backend> {
+    agent
+        .calls
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(|t| t.backend.clone())
 }
 
 pub async fn answer(agent: &Arc<Agent>, id: &str) -> zbus::Result<bool> {
-    if !known(agent, id) {
+    let Some(backend) = backend_of(agent, id) else {
         return Ok(false);
+    };
+    // Switch only the fallback call profile before accepting, so imsd's
+    // media helpers open the call sink/source directly. callaudiod keeps
+    // its normal switch-on-active timing.
+    audio::call_profile_mode(agent, true).await;
+    let res = match backend {
+        Backend::Modem(path) => match proxy(agent, path.as_str()).await {
+            Ok(p) => p.accept().await,
+            Err(e) => Err(e),
+        },
+        Backend::Ims(uni) => match agent.ims_proxy() {
+            Some(p) => p.accept(&uni).await,
+            None => Ok(()),
+        },
+    };
+    if let Err(e) = res {
+        let any_using_profile = agent
+            .calls
+            .lock()
+            .unwrap()
+            .values()
+            .any(|t| !t.info.is_ringing_in());
+        if !any_using_profile {
+            audio::call_profile_mode(agent, false).await;
+        }
+        return Err(e);
     }
-    proxy(agent, id).await?.accept().await?;
     Ok(true)
 }
 
 pub async fn decline(agent: &Arc<Agent>, id: &str) -> zbus::Result<bool> {
-    match agent.calls.lock().unwrap().get_mut(id) {
-        Some(t) => t.declined = true,
+    let backend = match agent.calls.lock().unwrap().get_mut(id) {
+        Some(t) => {
+            t.declined = true;
+            t.backend.clone()
+        }
         None => return Ok(false),
-    }
-    proxy(agent, id).await?.hangup().await?;
+    };
+    hangup_backend(agent, &backend).await?;
     Ok(true)
 }
 
 pub async fn hangup(agent: &Arc<Agent>, id: &str) -> zbus::Result<bool> {
     let ids: Vec<String> = if id.is_empty() {
         agent.calls.lock().unwrap().keys().cloned().collect()
-    } else if known(agent, id) {
+    } else if backend_of(agent, id).is_some() {
         vec![id.to_string()]
     } else {
         return Ok(false);
     };
     for i in ids {
         // Hanging up a ringing call declines it.
-        if let Some(t) = agent.calls.lock().unwrap().get_mut(&i) {
+        let backend = {
+            let mut calls = agent.calls.lock().unwrap();
+            let Some(t) = calls.get_mut(&i) else {
+                continue;
+            };
             if t.info.is_ringing_in() {
                 t.declined = true;
             }
-        }
-        proxy(agent, &i).await?.hangup().await?;
+            t.backend.clone()
+        };
+        hangup_backend(agent, &backend).await?;
     }
     Ok(true)
 }
 
 pub async fn send_dtmf(agent: &Arc<Agent>, id: &str, keys: &str) -> zbus::Result<bool> {
-    if !known(agent, id) {
+    let Some(backend) = backend_of(agent, id) else {
         return Ok(false);
+    };
+    match backend {
+        Backend::Modem(path) => proxy(agent, path.as_str()).await?.send_dtmf(keys).await?,
+        Backend::Ims(uni) => {
+            if let Some(p) = agent.ims_proxy() {
+                p.send_dtmf(&uni, keys).await?;
+            }
+        }
     }
-    proxy(agent, id).await?.send_dtmf(keys).await?;
     Ok(true)
 }
 
@@ -543,4 +876,23 @@ pub fn list(agent: &Agent) -> Vec<CallInfo> {
         .collect();
     v.sort_by_key(|c| c.started_ms);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ims_dial_converts_national_numbers_with_region() {
+        assert_eq!(ims_dial_number("07700900123", "GB"), "+447700900123");
+        assert_eq!(ims_dial_number("+447700900123", "US"), "+447700900123");
+        assert_eq!(ims_dial_number("2025550100", "US"), "+12025550100");
+    }
+
+    #[test]
+    fn ims_dial_leaves_short_and_service_codes_alone() {
+        assert_eq!(ims_dial_number("1233", "GB"), "1233");
+        assert_eq!(ims_dial_number("*100#", "GB"), "*100#");
+        assert_eq!(ims_dial_number("*31#07700900123", "GB"), "*31#07700900123");
+    }
 }
