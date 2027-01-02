@@ -37,6 +37,7 @@ struct Shared {
     fail_dial: bool,
     fail_accept: bool,
     timeout_dial: bool,
+    hang_dial: bool,
     end_before_reply: bool,
     active_before_reply: bool,
     dial_add_delay: Duration,
@@ -87,6 +88,17 @@ impl ImsIface {
         number: &str,
         #[zbus(connection)] conn: &Connection,
     ) -> fdo::Result<String> {
+        let hang = {
+            let mut s = self.state.lock().unwrap();
+            if s.hang_dial {
+                s.dialed.push(number.to_string());
+            }
+            s.hang_dial
+        };
+        if hang {
+            // imsd hangs: never answer.
+            std::future::pending::<()>().await;
+        }
         let (uni, auto, instant_end, instant_active, add_delay, call) = {
             let mut s = self.state.lock().unwrap();
             if s.timeout_dial {
@@ -326,6 +338,11 @@ impl MockIms {
     /// Make Dial time out with NoReply (imsd may have placed the call).
     pub fn set_timeout_dial(&self, on: bool) {
         self.state.lock().unwrap().timeout_dial = on;
+    }
+
+    /// Make Dial never answer (imsd hanging).
+    pub fn set_hang_dial(&self, on: bool) {
+        self.state.lock().unwrap().hang_dial = on;
     }
 
     /// Make Accept fail with a D-Bus error.

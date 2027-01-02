@@ -81,6 +81,7 @@ async fn rig(registered: bool) -> Rig {
         dnd_path: dir.path().join("omarchy/notifications.json"),
         mms_units: Vec::new(),
         mms_timeout: Duration::from_secs(2),
+        ims_dial_timeout: Duration::from_millis(300),
         ims: true,
         call_profile: None,
     };
@@ -376,6 +377,44 @@ async fn ims_dial_timeout_does_not_double_dial_modem() {
         r.modem.calls().is_empty(),
         "a D-Bus timeout on imsd Dial must not place a second call through the modem"
     );
+}
+
+#[tokio::test]
+async fn ims_dial_hang_gives_up_without_dialing_the_modem() {
+    let r = rig(true).await;
+    r.ims.set_auto_answer(false);
+    r.ims.set_hang_dial(true);
+
+    // imsd never answers Dial: the agent gives up after its time limit
+    // (300 ms in this rig) instead of waiting forever.
+    let asked = std::time::Instant::now();
+    let answer = tokio::time::timeout(Duration::from_secs(5), r.phone.dial("2025550101")).await;
+    let err = answer
+        .expect("Dial gives up on a hung imsd")
+        .expect_err("a hung imsd Dial fails");
+    assert!(
+        err.to_string().contains("imsd did not answer Dial in time"),
+        "{err}"
+    );
+    assert!(asked.elapsed() >= Duration::from_millis(300));
+    assert_eq!(r.ims.dialed(), vec![OTHER], "imsd got the Dial");
+    assert!(
+        r.modem.calls().is_empty(),
+        "a hung imsd Dial must not place a second call through the modem"
+    );
+    assert!(r.phone.list_calls().await.unwrap().is_empty());
+
+    // The agent still answers, and the next call goes over IMS as usual.
+    r.ims.set_hang_dial(false);
+    let id = tokio::time::timeout(Duration::from_secs(5), r.phone.dial(FRIEND))
+        .await
+        .expect("the agent answers after a hung Dial")
+        .unwrap();
+    assert!(id.starts_with("ims:"), "{id}");
+    assert_eq!(r.ims.dialed(), vec![OTHER, FRIEND]);
+    assert!(r.modem.calls().is_empty());
+    r.phone.hangup(&id).await.unwrap();
+    eventually(|| async { r.phone.list_calls().await.unwrap().is_empty() }).await;
 }
 
 #[tokio::test]
