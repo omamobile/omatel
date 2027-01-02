@@ -646,7 +646,18 @@ async fn place(agent: &Arc<Agent>, main: &str, post: String) -> Result<String, D
     // when imsd refuses the call outright.
     if let Some(proxy) = agent.ims_for_calls() {
         let ims_number = ims_dial_number(main, &agent.region());
-        match proxy.dial(&ims_number).await {
+        // zbus waits for a reply without a limit unless the connection sets
+        // a method timeout, so a hung imsd would hold Dial forever.
+        let reply = tokio::time::timeout(agent.cfg.ims_dial_timeout, proxy.dial(&ims_number)).await;
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(_) => {
+                // Like a lost reply: imsd may have queued the call.
+                tracing::warn!("imsd did not answer Dial in time: not falling back to the modem");
+                return Err(DialError::Failed("imsd did not answer Dial in time".into()));
+            }
+        };
+        match reply {
             Ok(uni) => {
                 let key = ims::key(&uni);
                 let name = agent.name_for(&ims_number);

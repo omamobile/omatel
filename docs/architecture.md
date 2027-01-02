@@ -238,7 +238,8 @@ client (`apps/omatel-agent/src/mms.rs`):
   service codes untouched. When `imsd` is absent, unregistered, or refuses
   `Dial` with a D-Bus error, outgoing calls fall back to ModemManager; a
   `Dial` reply timeout or transport drop does not fall back to avoid
-  double-dialing.
+  double-dialing. The agent stops waiting for imsd's `Dial` reply after
+  5 seconds and fails the same way, without the modem.
 - **Call-audio profile fallback (`OMATEL_CALL_PROFILE`).** When
   `callaudiod` is not running and `OMATEL_CALL_PROFILE` names a PipeWire
   card profile, `omatel-agent` switches the card to that profile via

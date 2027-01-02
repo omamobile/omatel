@@ -80,6 +80,10 @@ pub struct Config {
     pub mms_timeout: Duration,
     /// Follow imsd (`net.catcrafts.IMS1`) on the system bus for VoLTE calls.
     pub ims: bool,
+    /// How long imsd may take to answer `Dial`. imsd answers it at once
+    /// (it queues the call and returns its id), so a longer wait means it
+    /// hangs, and `Dial` fails without trying the modem.
+    pub ims_dial_timeout: Duration,
     /// Card profile to switch to during calls when callaudiod isn't running.
     pub call_profile: Option<CallProfile>,
 }
@@ -99,6 +103,7 @@ impl Config {
             mms_units: mms::unit_paths(),
             mms_timeout: Duration::from_secs(30),
             ims: std::env::var("OMATEL_IMS").as_deref() != Ok("0"),
+            ims_dial_timeout: Duration::from_secs(5),
             call_profile: CallProfile::from_environment(),
         }
     }

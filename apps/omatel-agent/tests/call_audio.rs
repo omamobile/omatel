@@ -139,6 +139,7 @@ async fn rig(before: Before) -> Rig {
         dnd_path: dir.path().join("omarchy/notifications.json"),
         mms_units: Vec::new(),
         mms_timeout: Duration::from_secs(2),
+        ims_dial_timeout: Duration::from_secs(5),
         ims: true,
         call_profile: Some(CallProfile {
             profile: EARPIECE.into(),
