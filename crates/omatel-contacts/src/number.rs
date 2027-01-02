@@ -167,6 +167,14 @@ pub fn to_e164(raw: &str, region: &str) -> Option<String> {
     (s.len() > 4).then_some(s)
 }
 
+/// [`to_e164`], only when the number exists in its country's numbering plan
+/// (E.164 forms of numbers that can't exist parse too).
+pub fn to_valid_e164(raw: &str, region: &str) -> Option<String> {
+    let e164 = to_e164(raw, region)?;
+    let n = phonenumber::parse(None, &e164).ok()?;
+    n.is_valid().then_some(e164)
+}
+
 /// The key a conversation or call-log entry is stored under: E.164 when
 /// the number parses, otherwise the sender as given (short codes and
 /// alphanumeric senders), trimmed. Without a caller ID prefix, so that a
@@ -412,6 +420,16 @@ mod tests {
         assert_eq!(normalize("6912345678", "GR"), "+306912345678");
         assert_eq!(normalize("2123456789", "GR"), "+302123456789");
         assert_eq!(normalize("+12025550100", "GR"), "+12025550100");
+    }
+
+    #[test]
+    fn valid_e164() {
+        let gr = |raw| to_valid_e164(raw, "GR");
+        assert_eq!(gr("2123456789").as_deref(), Some("+302123456789"));
+        assert_eq!(gr("6912345678").as_deref(), Some("+306912345678"));
+        assert_eq!(to_e164("2025550100", "GR").unwrap(), "+302025550100");
+        assert_eq!(gr("2025550100"), None);
+        assert_eq!(gr("54321"), None);
     }
 
     #[test]

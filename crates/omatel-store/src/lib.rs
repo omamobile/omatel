@@ -20,6 +20,7 @@
 pub mod blocked;
 pub mod calls;
 pub mod messages;
+pub mod repair;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};

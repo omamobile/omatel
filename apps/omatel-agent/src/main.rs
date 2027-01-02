@@ -2,7 +2,9 @@
 //! omatel-agent: the headless service behind Phone and Messages. Started
 //! by its systemd user unit (`omatel-agent.service`) at login.
 
-use clap::Parser;
+mod repair;
+
+use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -19,6 +21,15 @@ struct Cli {
     /// Stop the agent first (`systemctl --user stop omatel-agent`).
     #[arg(long, value_name = "SCHEMA")]
     downgrade_store: Option<u32>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Fix conversations whose number was read as a US one on a phone
+    /// outside the US. Reports only, unless --apply is given.
+    RepairRegion(repair::Args),
 }
 
 /// Log to the terminal when there is one, otherwise to the journal as
@@ -51,6 +62,9 @@ fn init_logging() {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::RepairRegion(args)) = &cli.command {
+        return repair::run(args);
+    }
     init_logging();
     if let Some(to) = cli.downgrade_store {
         let path = omatel_store::data_dir().join("messages.db");

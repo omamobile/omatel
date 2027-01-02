@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{connect, downgrade, now_ms, open, Error, Result, EXPORT_VERSION};
 
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE conversations (
         id INTEGER PRIMARY KEY,
         address TEXT NOT NULL UNIQUE,
